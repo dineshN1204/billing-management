@@ -1,22 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, Link2, Save, Send } from 'lucide-react'
-import { Button, Card, Field, Loading, PageTitle, SelectField, TextArea } from '../components/ui'
+import { Button, Card, DateField, Field, Loading, PageTitle, SelectField, TextArea } from '../components/ui'
 import { DcItemEditor } from '../components/DcItemEditor'
+import { DcPaper } from '../components/DcPaper'
 import { DcPartyPicker } from '../components/DcPartyPicker'
+import { QuickCreateProduct } from '../components/QuickCreateProduct'
 import { useAuth } from '../lib/auth'
 import { dcApi, loadDcBundle, optionValue } from '../lib/dc-api'
-import { DC_TYPE_DESCRIPTION, DC_TYPE_LABEL, draftFromItem, emptyItem, type DcBundle, type DcInwardLine, type DcItemDraft, type DcType } from '../lib/dc-types'
-import { explainError, today } from '../lib/format'
+import { DC_TYPE_DESCRIPTION, DC_TYPE_LABEL, draftFromItem, emptyItem, type DcBundle, type DcDocument, type DcInwardLine, type DcItem, type DcItemDraft, type DcType } from '../lib/dc-types'
+import { displayDate, explainError, financialYear, today } from '../lib/format'
 import { firstLineWithoutQuantity, parseQty, qty } from '../lib/dc-quantities'
 import { db } from '../lib/db'
 import { settle } from '../lib/async'
+import { escapeLike } from '../lib/product-search'
 import type { Customer, Product } from '../lib/types'
 
 type Party = Pick<Customer, 'id' | 'name' | 'gstin' | 'party_type'>
 
 type Form = {
   dc_date: string
+  /** The challan number. Empty on a new form until the peek fills it in, and
+   *  then editable so an older challan's number can be recorded. */
+  dc_number: string
   party_id: string
   purpose: string
   receipt_type: string
@@ -41,6 +47,8 @@ type Form = {
   remarks: string
   prepared_by: string
   authorized_by: string
+  /** Name of the party who received the material, printed as "Received from" on the challan. */
+  received_from: string
   /**
    * The inward challan this one answers.
    *
@@ -54,6 +62,7 @@ type Form = {
 
 const blank = (): Form => ({
   dc_date: today(),
+  dc_number: '',
   party_id: '',
   purpose: '',
   receipt_type: '',
@@ -78,6 +87,7 @@ const blank = (): Form => ({
   remarks: '',
   prepared_by: '',
   authorized_by: '',
+  received_from: '',
   reference_inward_dc_id: '',
 })
 
@@ -99,12 +109,18 @@ export function DcForm({ dcType }: { dcType: DcType }) {
   const [items, setItems] = useState<DcItemDraft[]>([emptyItem()])
   const [options, setOptions] = useState<Record<string, string[]>>({})
   const [productMatches, setProductMatches] = useState<Record<string, Product[]>>({})
+  // Which line asked to create a new product from a typed part number.
+  const [quickCreate, setQuickCreate] = useState<{ index: number; term: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(Boolean(id))
   const [error, setError] = useState('')
   // Row version of the challan being edited, sent back as expected_version so a
   // concurrent edit is refused instead of silently overwritten.
   const [version, setVersion] = useState<number | null>(null)
+  // Whether the operator typed the DC number themselves (to record an older
+  // challan, say) rather than letting the peek fill it in. Once true, a later
+  // peek never overwrites the choice.
+  const [numberChosen, setNumberChosen] = useState(false)
   // Which line's quantity the form refused, plus a nonce so pressing Save again
   // on the same line still re-runs the focus effect inside the line editor.
   const [qtyIssue, setQtyIssue] = useState<{ index: number; seq: number } | null>(null)
@@ -126,6 +142,22 @@ export function DcForm({ dcType }: { dcType: DcType }) {
   const [mixedSources, setMixedSources] = useState(false)
   const searchTimer = useRef(0)
   const sourceTimer = useRef(0)
+  // Reference outward DC: a number typed by the operator. When it names an
+  // existing outward DC, that DC's remaining lines (declared − dispatched −
+  // rejected) are pre-filled into the material details so a fresh outward DC
+  // can be raised for what is still left to send.
+  const [refOutwardDc, setRefOutwardDc] = useState('')
+  const [refOutwardMatches, setRefOutwardMatches] = useState<Array<{
+    dc_id: string; dc_number: string; dc_date: string; party_name: string
+  }>>([])
+  const [refOutwardLoading, setRefOutwardLoading] = useState(false)
+  const [refOutwardError, setRefOutwardError] = useState('')
+  const refOutwardTimer = useRef(0)
+  // Guards a ref-outward search so a slow response cannot overwrite a newer one.
+  const refOutwardToken = useRef(0)
+  // True when the referenced outward DC was found but every line is fully
+  // dispatched/rejected, so nothing is left to pre-fill.
+  const [refOutwardNoRemaining, setRefOutwardNoRemaining] = useState(false)
 
   const title = DC_TYPE_LABEL[dcType]
   const listPath = dcType === 'inward' ? '/dc/inward' : '/dc/outward'
@@ -192,25 +224,126 @@ export function DcForm({ dcType }: { dcType: DcType }) {
       setParty({ id: inward.party_id, name: inward.party_name, gstin: inward.party_gstin, party_type: inward.party_type })
       setForm(old => ({ ...old, party_id: inward.party_id, reference_inward_dc_id: inward.id }))
       setReferenceInwardNumber(inward.dc_number)
-      const lines = await settle(() => dcApi.inwardLines(organization.id, inward.party_id))
-      if (!active) return
-      if (!lines.ok) { setError(explainError(lines.error, 'Could not load the lines of that inward challan.')); return }
-      const mine = lines.value.filter(line => line.inward_dc_id === inward.id)
-      if (mine.length) {
-        // The form always starts with one blank line. Opened from an inward
-        // challan that blank is dropped first: the lines below come from that
-        // challan, and the empty row above them had nothing to fill in.
+      // Load all lines directly from the inward challan's items, regardless of
+      // available quantity. `dc_inward_lines` filters to lines with available
+      // quantity > 0, but this workflow bypasses that restriction — the database
+      // will enforce balance checks when the outward DC is saved.
+      const bundleItems = head.value.bundle?.items ?? []
+      if (bundleItems.length) {
         setItems([])
-        for (const line of mine) {
+        for (const item of bundleItems) {
           if (!active) return
-          addFromSource(line)
+          addFromInwardItem(item)
         }
       } else {
-        setError(`Every line of ${inward.dc_number} has already been dispatched or rejected. There is nothing left to send back.`)
+        setItems([])
       }
     })()
     return () => { active = false }
   }, [organization, params, id, dcType])
+
+  /**
+   * Opened from an outward challan: /dc/outward/new?fromOutward=<id>.
+   *
+   * Creates a continuation outward for what is still left to send: every line
+   * with remaining quantity (declared − dispatched − rejected) is pre-filled at
+   * its remaining quantity, and the challan takes the next number in the shared
+   * inward/outward sequence (0140 after 0139) rather than mirroring the inward
+   * serial with a -2 suffix. Lines keep their source_inward_item_id so the new
+   * challan still draws from - and answers - the same inward challan.
+   */
+  useEffect(() => {
+    const fromOutward = params.get('fromOutward')
+    if (!organization || !fromOutward || id || dcType !== 'outward_customer') return
+    let active = true
+    void (async () => {
+      const head = await settle(() => loadDcBundle(fromOutward, organization.id))
+      if (!active) return
+      if (!head.ok) { setError(explainError(head.error, 'Could not open the outward challan.')); return }
+      const outward = head.value.bundle?.document
+      if (!outward) { setError('That outward challan could not be found.'); return }
+      const bundle = head.value.bundle
+      setParty({ id: outward.party_id, name: outward.party_name, gstin: outward.party_gstin, party_type: outward.party_type })
+      setForm(old => ({ ...old, party_id: outward.party_id }))
+      if (bundle) {
+        const drafts = bundle.items
+          .map(item => {
+            const remaining = Math.max(0, item.declared_qty - (item.qty_dispatched ?? 0) - (item.rejected_qty ?? 0))
+            return { item, remaining }
+          })
+          .filter(line => line.remaining > 0)
+          .map(line => {
+            const item = line.item
+            const draft = emptyItem()
+            return {
+              ...draft,
+              part_number: item.part_number,
+              customer_part_number: item.customer_part_number ?? '',
+              customer_dc_number: item.customer_dc_number ?? item.source_inward_customer_dc_number ?? '',
+              drawing_number: item.drawing_number ?? '',
+              drawing_revision: item.drawing_revision ?? '',
+              description: item.description ?? item.part_number,
+              batch_lot_no: item.batch_lot_no ?? '',
+              heat_no: item.heat_no ?? '',
+              material_grade: item.material_grade ?? '',
+              unit: item.unit,
+              supply_source: item.supply_source,
+              ordered_qty: item.ordered_qty != null ? String(item.ordered_qty) : '',
+              processing_operation: item.processing_operation ?? '',
+              material_owner_id: item.material_owner_id ?? '',
+              item_remarks: item.item_remarks ?? '',
+              declared_qty: String(line.remaining),
+              qty: '',
+              source_inward_item_id: item.source_inward_item_id,
+              rejected_qty: '0',
+              rejection_reason: '',
+              rejection_reason_other: '',
+            }
+          })
+        if (drafts.length) {
+          setItems(old => {
+            const first = old[0]
+            const fresh = old.length === 1 && first != null && first.part_number.trim() === '' && first.declared_qty.trim() === '' && !first.source_inward_item_id
+            if (fresh) return drafts
+            return [...old, ...drafts]
+          })
+        }
+      }
+    })()
+    return () => { active = false }
+  }, [organization, params, id, dcType])
+
+  /**
+   * The DC number the form offers on a new challan: the next free number for
+   * the document type, or the mirrored serial when an outward challan answers
+   * one inward challan. It is a peek — it does not take the number — so the
+   * field is a suggestion, and the number the save actually uses is the one
+   * the database picks (the typed number included). Typing over the suggestion
+   * records an older challan; a later peek never overwrites that choice.
+   */
+  useEffect(() => {
+    if (!organization || id) return
+    let active = true
+    void settle(() => dcApi.nextDcNumber(organization.id, dcType, form.dc_date, form.reference_inward_dc_id || null))
+      .then(result => {
+        if (!active || !result.ok) return
+        const next = result.value
+        if (!next) return
+        setForm(old => {
+          if (form.reference_inward_dc_id) {
+            // Mirrored number: the inward challan's serial is offered as a
+            // suggestion. The field is editable so the operator can correct it;
+            // once the user types or the field already has a value, it is left
+            // alone (same rule as a standalone outward challan).
+            if (numberChosen || old.dc_number.trim() !== '') return old
+            return { ...old, dc_number: next }
+          }
+          if (numberChosen || old.dc_number.trim() !== '') return old
+          return { ...old, dc_number: next }
+        })
+      })
+    return () => { active = false }
+  }, [organization, id, dcType, form.dc_date, form.reference_inward_dc_id, numberChosen])
 
   useEffect(() => {
     if (!id || !organization) return
@@ -230,6 +363,7 @@ export function DcForm({ dcType }: { dcType: DcType }) {
       setVersion(typeof (data as { version?: unknown }).version === 'number' ? (data as { version: number }).version : null)
       setForm({
         dc_date: doc.dc_date ?? today(),
+        dc_number: doc.dc_number ?? '',
         party_id: doc.party_id ?? '',
         purpose: doc.purpose ?? '',
         receipt_type: doc.receipt_type ?? '',
@@ -254,6 +388,7 @@ export function DcForm({ dcType }: { dcType: DcType }) {
         remarks: doc.remarks ?? '',
         prepared_by: doc.prepared_by ?? '',
         authorized_by: doc.authorized_by ?? '',
+        received_from: doc.receiver_name ?? '',
         reference_inward_dc_id: doc.reference_inward_dc_id ?? '',
       })
       if (doc.party_id && typeof doc.party_id === 'string') {
@@ -367,14 +502,19 @@ export function DcForm({ dcType }: { dcType: DcType }) {
   /**
    * The customer DC numbers this outward challan will print.
    *
-   * Taken from the inward lines the lines were drawn from, which is the only
-   * place the fact exists. A line of our own finished stock contributes
-   * nothing, so a mixed challan names only the customer DCs its material
-   * actually arrived on.
+   * The number typed directly on a line (a direct outward challan), plus the
+   * one that came in with a linked inward line. A line of our own finished
+   * stock with no number typed contributes nothing, so a mixed challan names
+   * only the customer DCs it actually carries.
    */
   const customerDcPreview = useMemo(() => {
     const numbers = new Set<string>()
     for (const item of items) {
+      // A directly typed customer DC number (a direct outward challan), plus
+      // the one inherited from a linked inward line.
+      if (item.customer_dc_number && item.customer_dc_number.trim()) {
+        numbers.add(item.customer_dc_number.trim())
+      }
       const source = item.source_inward_item_id
         ? inwardLines.find(line => line.item_id === item.source_inward_item_id)
         : undefined
@@ -382,6 +522,157 @@ export function DcForm({ dcType }: { dcType: DcType }) {
     }
     return [...numbers].sort((a, b) => a.localeCompare(b))
   }, [items, inwardLines])
+
+  /**
+   * Preview bundle built from the current (unsaved) form state, so the operator
+   * can see what the printed outward DC will look like before saving.
+   */
+  const previewBundle = useMemo<DcBundle | null>(() => {
+    if (dcType !== 'outward_customer') return null
+
+    const previewItems: DcItem[] = items.map((draft, index) => ({
+      id: draft.key,
+      dc_id: id ?? '',
+      line_no: index + 1,
+      product_id: draft.product_id,
+      part_number: draft.part_number,
+      customer_part_number: draft.customer_part_number || null,
+      customer_dc_number: draft.customer_dc_number || null,
+      description: draft.description || null,
+      drawing_number: draft.drawing_number || null,
+      drawing_revision: draft.drawing_revision || null,
+      batch_lot_no: draft.batch_lot_no || null,
+      heat_no: draft.heat_no || null,
+      material_grade: draft.material_grade || null,
+      unit: draft.unit,
+      supply_source: draft.supply_source,
+      declared_qty: parseQty(draft.declared_qty),
+      received_qty: 0,
+      shortage_qty: 0,
+      excess_qty: 0,
+      damaged_qty: 0,
+      inspection_required: false,
+      inspected_qty: 0,
+      accepted_qty: 0,
+      rejected_qty: parseQty(draft.rejected_qty),
+      rework_qty: 0,
+      pending_inspection_qty: 0,
+      inspection_status: 'accepted',
+      inspection_date: null,
+      rejection_reason: draft.rejection_reason || null,
+      inspection_report_no: null,
+      inspection_remarks: null,
+      processing_operation: draft.processing_operation || null,
+      qty_sent: 0,
+      expected_return_qty: null,
+      returned_qty: 0,
+      accepted_return_qty: 0,
+      rejected_return_qty: 0,
+      scrap_qty: 0,
+      still_at_vendor_qty: null,
+      ordered_qty: draft.ordered_qty === '' ? null : parseQty(draft.ordered_qty),
+      previously_dispatched_qty: 0,
+      qty_dispatched: parseQty(draft.qty),
+      qty_delivered: 0,
+      source_inward_item_id: draft.source_inward_item_id || null,
+      source_inward_customer_dc_number: null,
+      material_owner_id: draft.material_owner_id || null,
+      production_order_id: null,
+      storage_location: null,
+      item_remarks: draft.item_remarks || null,
+    }))
+
+    const document: DcDocument = {
+      id: id ?? '',
+      organization_id: organization?.id ?? '',
+      dc_type: dcType,
+      dc_number: form.dc_number,
+      dc_date: form.dc_date,
+      financial_year: financialYear(form.dc_date),
+      status: 'draft',
+      party_id: form.party_id,
+      party_type: party?.party_type ?? 'customer',
+      party_name: party?.name ?? '',
+      party_gstin: party?.gstin ?? null,
+      party_phone: null,
+      party_email: null,
+      party_address: null,
+      party_state_code: null,
+      party_pincode: null,
+      party_contact_person: null,
+      party_ship_to: null,
+      receipt_type: form.receipt_type,
+      movement_type: form.movement_type,
+      delivery_purpose: form.delivery_purpose,
+      purpose: form.purpose,
+      external_dc_number: form.external_dc_number,
+      external_dc_date: form.external_dc_date || null,
+      external_notes: form.external_notes,
+      purchase_order_no: form.purchase_order_no,
+      job_work_order_id: null,
+      production_order_id: null,
+      reference_inward_dc_id: form.reference_inward_dc_id || null,
+      customer_order_reference: form.customer_order_reference,
+      delivery_schedule_reference: form.delivery_schedule_reference,
+      mode_of_transport: form.mode_of_transport,
+      transporter_name: form.transporter_name,
+      transporter_gstin: null,
+      vehicle_number: form.vehicle_number,
+      driver_name: form.driver_name,
+      driver_contact: form.driver_contact,
+      lr_number: form.lr_number,
+      docket_number: form.docket_number,
+      eway_bill_number: form.eway_bill_number,
+      package_count: form.package_count === '' ? null : Number(form.package_count) || null,
+      package_type: null,
+      gross_weight: null,
+      net_weight: null,
+      dispatch_at: null,
+      expected_arrival_at: form.expected_arrival_at || null,
+      actual_arrival_at: null,
+      expected_return_at: null,
+      actual_delivery_at: null,
+      receipt_date: null,
+      receipt_time: null,
+      received_by: form.received_from || null,
+      prepared_by: form.prepared_by || null,
+      authorized_by: form.authorized_by || null,
+      receiver_name: null,
+      proof_of_delivery_ref: null,
+      unloading_remarks: null,
+      dispatch_remarks: null,
+      remarks: form.remarks,
+      internal_remarks: null,
+      version: version ?? 1,
+      finalized_at: null,
+      cancelled_at: null,
+      cancel_reason: null,
+      created_at: new Date().toISOString(),
+    }
+
+    const customerDcNumbers = [...new Set(items.map(item => item.customer_dc_number).filter(Boolean))].sort((a, b) => (a ?? '').localeCompare(b ?? ''))
+
+    return {
+      document,
+      items: previewItems,
+      movements: [],
+      inspections: [],
+      machining_results: [],
+      rejections: [],
+      customer_dc_numbers: customerDcNumbers.length > 0 ? customerDcNumbers : undefined,
+    }
+  }, [dcType, id, items, form, party, organization, version])
+
+  /**
+   * The letterhead for the preview: taken from the signed-in workspace.
+   */
+  const previewCompany = useMemo(() => ({
+    name: organization?.name ?? 'Organization',
+    gstin: organization?.gstin ?? null,
+    address: organization?.address ?? null,
+    phone: organization?.phone ?? null,
+    email: organization?.email ?? null,
+  }), [organization])
 
   /**
    * Turns a picked inward line into an outward line.
@@ -402,12 +693,41 @@ export function DcForm({ dcType }: { dcType: DcType }) {
         customer_dc_number: line.customer_dc_number ?? '',
         drawing_number: line.drawing_number ?? '',
         drawing_revision: line.drawing_revision ?? '',
-        description: line.part_number,
+        description: line.description ?? line.part_number,
         batch_lot_no: line.batch_lot_no ?? '',
         unit: line.unit,
         supply_source: 'customer_material',
         declared_qty: String(line.available_qty),
+        qty: '',
         source_inward_item_id: line.item_id,
+      }]
+    })
+  }
+
+  /**
+   * Same as addFromSource, but takes a DcItem from the inward bundle directly.
+   * Used when the outward form is opened from an inward DC and the lines are
+   * loaded from the bundle rather than from `dc_inward_lines` (which filters
+   * to lines with available quantity > 0).
+   */
+  function addFromInwardItem(item: DcItem) {
+    setItems(old => {
+      if (old.some(draft => draft.source_inward_item_id === item.id)) return old
+      const draft = emptyItem()
+      return [...old, {
+        ...draft,
+        part_number: item.part_number,
+        customer_part_number: item.customer_part_number ?? '',
+        customer_dc_number: item.customer_dc_number ?? '',
+        drawing_number: item.drawing_number ?? '',
+        drawing_revision: item.drawing_revision ?? '',
+        description: item.description ?? item.part_number,
+        batch_lot_no: item.batch_lot_no ?? '',
+        unit: item.unit,
+        supply_source: 'customer_material',
+        declared_qty: String(item.accepted_qty || item.declared_qty || (item.source_available_qty ?? 0)),
+        qty: '',
+        source_inward_item_id: item.id,
       }]
     })
   }
@@ -416,10 +736,123 @@ export function DcForm({ dcType }: { dcType: DcType }) {
     if (!organization || term.trim().length < 2) return
     window.clearTimeout(searchTimer.current)
     searchTimer.current = window.setTimeout(async () => {
+      // Match the name or the product code (part number): the part number is
+      // how operators know the part.
+      const q = escapeLike(term.trim())
       const { data } = await db.from('products').select('*').eq('organization_id', organization.id)
-        .is('deleted_at', null).ilike('name', `%${term.replace(/[\\%_]/g, '\\$&')}%`).limit(6)
+        .is('deleted_at', null).or(`name.ilike.%${q}%,product_code.ilike.%${q}%`).limit(6)
       setProductMatches(old => ({ ...old, [`${index}:${term}`]: (data ?? []) as Product[] }))
     }, 220)
+  }
+
+  /**
+   * Search outward customer DCs by number, so the operator can pick a referenced
+   * outward DC whose remaining lines should be pre-filled.
+   */
+  function searchRefOutward(term: string) {
+    if (!organization || term.trim().length < 2) { setRefOutwardMatches([]); return }
+    window.clearTimeout(refOutwardTimer.current)
+    refOutwardToken.current++
+    const token = refOutwardToken.current
+    refOutwardTimer.current = window.setTimeout(async () => {
+      const q = escapeLike(term.trim())
+      const result = await settle(() => db.from('dc_documents').select('id,dc_number,dc_date,party_name')
+        .eq('organization_id', organization.id)
+        .eq('dc_type', 'outward_customer')
+        .is('deleted_at', null)
+        .ilike('dc_number', `${q}%`)
+        .limit(10))
+      if (token !== refOutwardToken.current) return
+      if (!result.ok) { setRefOutwardError(explainError(result.error, 'Could not search outward DCs.')); return }
+      // dc_documents has no `dc_id` column; map id -> dc_id so the rest of the
+      // handler can keep using dc_id everywhere.
+      const rows = ((result.value.data ?? []) as Array<{ id: string; dc_number: string; dc_date: string; party_name: string }>)
+        .map(row => ({ dc_id: row.id, dc_number: row.dc_number, dc_date: row.dc_date, party_name: row.party_name }))
+      setRefOutwardMatches(rows)
+    }, 250)
+    return () => { refOutwardToken.current++ }
+  }
+
+  /**
+   * Load the referenced outward DC and pre-fill its remaining lines into the
+   * material details. Remaining = declared − (dispatched + rejected), floored at
+   * zero; only lines with something remaining are offered.
+   */
+  async function loadRefOutward(dcId: string, dcNumber: string) {
+    if (!organization) return
+    setRefOutwardLoading(true); setRefOutwardError('')
+    try {
+      const result = await settle(() => loadDcBundle(dcId, organization.id))
+      if (!result.ok) throw new Error(explainError(result.error, 'That outward DC could not be loaded.'))
+      const bundle = result.value.bundle
+      if (!bundle) throw new Error('That outward DC could not be loaded.')
+
+      const drafts = bundle.items
+        .map(item => {
+          // Remaining = declared − dispatched − rejected, floored at zero, for
+          // every line regardless of whether it traces to an inward line.
+          const remaining = Math.max(0, item.declared_qty - (item.qty_dispatched ?? 0) - (item.rejected_qty ?? 0))
+          return { item, remaining }
+        })
+        .filter(line => line.remaining > 0)
+        .map(line => {
+          const item = line.item
+          const draft = emptyItem()
+          return {
+            ...draft,
+            part_number: item.part_number,
+            customer_part_number: item.customer_part_number ?? '',
+            customer_dc_number: item.customer_dc_number ?? item.source_inward_customer_dc_number ?? '',
+            drawing_number: item.drawing_number ?? '',
+            drawing_revision: item.drawing_revision ?? '',
+            description: item.description ?? item.part_number,
+            batch_lot_no: item.batch_lot_no ?? '',
+            heat_no: item.heat_no ?? '',
+            material_grade: item.material_grade ?? '',
+            unit: item.unit,
+            supply_source: item.supply_source,
+            ordered_qty: item.ordered_qty != null ? String(item.ordered_qty) : '',
+            processing_operation: item.processing_operation ?? '',
+            material_owner_id: item.material_owner_id ?? '',
+            item_remarks: item.item_remarks ?? '',
+            declared_qty: String(line.remaining),
+            qty: '',
+            source_inward_item_id: item.source_inward_item_id,
+            rejected_qty: '0',
+            rejection_reason: '',
+            rejection_reason_other: '',
+          }
+        })
+
+      setItems(old => {
+        const first = old[0]
+        const fresh = old.length === 1
+          && first != null
+          && first.part_number.trim() === ''
+          && first.declared_qty.trim() === ''
+          && !first.source_inward_item_id
+        if (fresh) return drafts
+        const existing = new Set(old.map(i => i.source_inward_item_id).filter((id): id is string => Boolean(id)))
+        const toAdd = drafts.filter(d => !d.source_inward_item_id || !existing.has(d.source_inward_item_id))
+        return [...old, ...toAdd]
+      })
+
+      setRefOutwardDc(dcNumber)
+      // Carry the referenced outward DC's customer over so the new challan is
+      // raised against the same party and can't be mistakenly assigned to
+      // someone else.
+      const refParty = bundle.document
+      if (refParty.party_id) {
+        setParty({ id: refParty.party_id, name: refParty.party_name, gstin: refParty.party_gstin ?? null, party_type: refParty.party_type })
+        set('party_id', refParty.party_id)
+      }
+      setRefOutwardMatches([])
+      setRefOutwardNoRemaining(drafts.length === 0)
+    } catch (cause) {
+      setRefOutwardError(explainError(cause, 'Could not load the referenced outward DC.'))
+    } finally {
+      setRefOutwardLoading(false)
+    }
   }
 
   function pickProduct(index: number, product: Product) {
@@ -428,7 +861,7 @@ export function DcForm({ dcType }: { dcType: DcType }) {
         ...item,
         product_id: product.id,
         part_number: product.product_code || product.name,
-        description: product.description ?? item.description,
+        description: product.name ?? item.description,
         unit: product.unit || item.unit,
       }
       : item)))
@@ -460,6 +893,12 @@ export function DcForm({ dcType }: { dcType: DcType }) {
         dc_id: id ?? null,
         party_id: party.id,
         finalize,
+        // The typed number is sent when the operator chose one — on a new
+        // challan to record an older number (the database assigns the next free
+        // one otherwise), and on an edit to renumber it. On an edit the server
+        // keeps the stored number when this is empty or unchanged, so a save
+        // that never touched the field cannot alter it.
+        dc_number: numberChosen && form.dc_number.trim() !== '' ? form.dc_number.trim() : null,
         // Optimistic concurrency. Without this the RPC's VERSION_CONFLICT guard
         // can never fire (0018 skips the check when the value is null), so two
         // people editing the same draft silently overwrote each other.
@@ -467,6 +906,7 @@ export function DcForm({ dcType }: { dcType: DcType }) {
         expected_arrival_at: form.expected_arrival_at || null,
         external_dc_date: form.external_dc_date || null,
         package_count: form.package_count || null,
+        receiver_name: form.received_from || null,
         items: items.map(item => ({
           product_id: item.product_id,
           part_number: item.part_number.trim(),
@@ -501,11 +941,27 @@ export function DcForm({ dcType }: { dcType: DcType }) {
 
           supply_source: item.supply_source,
 
-          declared_qty: item.declared_qty || 0,
+          declared_qty: item.declared_qty !== undefined && item.declared_qty !== '' ? item.declared_qty : 0,
+
+          qty_dispatched: item.qty !== undefined && item.qty !== '' ? item.qty : 0,
 
           processing_operation: item.processing_operation || null,
           material_owner_id: item.material_owner_id || null,
           item_remarks: item.item_remarks || null,
+          // Rejection quantity and reason, recorded on the outward line. Empty
+          // or blank fields are sent as null so a draft that never recorded a
+          // rejection does not overwrite an existing one on re-save.
+          // When 'Other' is selected, the custom reason text is saved instead.
+          rejected_qty: item.rejected_qty !== undefined && item.rejected_qty !== '' ? item.rejected_qty : 0,
+          rejection_reason: (() => {
+            if (item.rejection_reason === 'Other') {
+              if (!item.rejection_reason_other || !item.rejection_reason_other.trim()) {
+                throw new Error(`Line ${items.indexOf(item) + 1}: Please specify the rejection reason.`)
+              }
+              return item.rejection_reason_other.trim()
+            }
+            return item.rejection_reason || null
+          })(),
         })),
       }
 
@@ -534,16 +990,6 @@ export function DcForm({ dcType }: { dcType: DcType }) {
           eyebrow={id ? 'EDIT CHALLAN' : 'NEW CHALLAN'}
           title={id ? `Edit ${form.external_dc_number || 'challan'}` : title}
           description={DC_TYPE_DESCRIPTION[dcType]}
-          action={
-            <div className="inline-actions">
-              <Button variant="secondary" disabled={busy || organization?.role === 'viewer'} onClick={() => void save(false)}>
-                <Save size={16} /> Save draft
-              </Button>
-              <Button disabled={busy || organization?.role === 'viewer'} onClick={() => void save(true)}>
-                <Send size={16} /> Finalize
-              </Button>
-            </div>
-          }
         />
       </div>
 
@@ -553,7 +999,27 @@ export function DcForm({ dcType }: { dcType: DcType }) {
         <Card>
           <h2>DC information</h2>
           <div className="field-grid">
-            <Field label="DC date" type="date" required value={form.dc_date} onChange={e => set('dc_date', e.target.value)} />
+            <DateField label="DC date" required value={form.dc_date} onChange={v => { set('dc_date', v); if (!id && !numberChosen) setForm(f => ({ ...f, dc_number: '' })) }} />
+            {/* The challan number. Offered on a new challan as the next free
+                number, and typable so an older challan's number can be
+                recorded — the same pattern as the bill number. On an existing
+                challan it stays typable and renumbers the document, subject to
+                the same checks (uniqueness, financial year, bill serials).
+                Read-only only on an outward challan that answers an inward one,
+                where the serial is shared and is a promise, not a choice. */}
+            <Field
+              label="DC number"
+              value={form.dc_number}
+              onChange={e => { set('dc_number', e.target.value); setNumberChosen(true) }}
+              readOnly={false}
+              hint={
+                dcType === 'outward_customer' && form.reference_inward_dc_id
+                  ? 'Suggested number mirrors the inward challan serial for the first outward; a continuation takes the next number in the shared sequence. You can edit it.'
+                  : id != null
+                    ? 'A saved challan can be renumbered here; the change is checked against other challans and bills.'
+                    : `Next free number in ${financialYear(form.dc_date)}. Type another number to record an older challan.`
+              }
+            />
             {/* The header-level customer DC number is gone. One inward challan
                 can carry material from several of the customer's own challans,
                 so the number belongs on the line - where it also drives the
@@ -578,6 +1044,97 @@ export function DcForm({ dcType }: { dcType: DcType }) {
                 readOnly
                 hint="This outward challan takes the same serial as the inward one."
               />
+            )}
+            {dcType === 'outward_customer' && (
+              <>
+                <Field
+                  label="Reference outward DC"
+                  value={refOutwardDc}
+                  onChange={e => { setRefOutwardDc(e.target.value); searchRefOutward(e.target.value); setRefOutwardNoRemaining(false) }}
+                  onKeyDown={async e => {
+                    if (e.key !== 'Enter') return
+                    e.preventDefault()
+                    const val = refOutwardDc.trim()
+                    if (!val) return
+                    setRefOutwardError('')
+                    setRefOutwardNoRemaining(false)
+                    // Use an exact match already found by the live search, or
+                    // look the number up directly so Enter works even before the
+                    // debounced search has returned.
+                    let match: { dc_id: string; dc_number: string } | undefined
+                    const exact = refOutwardMatches.filter(m => m.dc_number === val)
+                    if (exact.length === 1) {
+                      match = exact[0]
+                    }
+                    if (!match) {
+                      const result = await settle(() => db.from('dc_documents').select('id,dc_number')
+                        .eq('organization_id', organization.id)
+                        .eq('dc_type', 'outward_customer')
+                        .is('deleted_at', null)
+                        .eq('dc_number', val)
+                        .maybeSingle())
+                      if (!result.ok || !result.value.data) {
+                        setRefOutwardError('No matching outward DC found.')
+                        return
+                      }
+                      match = { dc_id: (result.value.data as { id: string; dc_number: string }).id, dc_number: (result.value.data as { id: string; dc_number: string }).dc_number }
+                    }
+                    void loadRefOutward(match.dc_id, match.dc_number)
+                  }}
+                  onFocus={() => {
+                    if (!refOutwardDc.trim()) {
+                      setRefOutwardDc(`KI/OUT/${financialYear(form.dc_date)}/`)
+                    }
+                  }}
+                  onBlur={async e => {
+                    const val = e.target.value.trim()
+                    if (!val) return
+                    setRefOutwardError('')
+                    setRefOutwardNoRemaining(false)
+                    // Direct exact lookup so typing the full DC number always
+                    // loads it, even when it didn't appear in the prefix-search
+                    // dropdown. Falls back to an exact match already found by
+                    // the live search to avoid an extra round trip.
+                    let match: { dc_id: string; dc_number: string } | undefined
+                    const searchMatch = refOutwardMatches.find(m => m.dc_number === val)
+                    if (searchMatch) {
+                      match = { dc_id: searchMatch.dc_id, dc_number: searchMatch.dc_number }
+                    }
+                    if (!match) {
+                      const result = await settle(() => db.from('dc_documents').select('id,dc_number')
+                        .eq('organization_id', organization.id)
+                        .eq('dc_type', 'outward_customer')
+                        .is('deleted_at', null)
+                        .eq('dc_number', val)
+                        .maybeSingle())
+                      if (!result.ok || !result.value.data) {
+                        setRefOutwardError('No matching outward DC found.')
+                        return
+                      }
+                      const row = result.value.data as { id: string; dc_number: string }
+                      match = { dc_id: row.id, dc_number: row.dc_number }
+                    }
+                    void loadRefOutward(match.dc_id, match.dc_number)
+                  }}
+                  hint="Type an existing outward DC number; its remaining lines are pre-filled here."
+                />
+                {refOutwardLoading && <p className="muted">Loading outward DC...</p>}
+                {refOutwardError && <p role="alert" className="error-box">{refOutwardError}</p>}
+                {refOutwardNoRemaining && <p className="muted">This outward DC has no remaining quantities to pre-fill.</p>}
+                {refOutwardMatches.length > 0 && (
+                  <ul className="plain-list">
+                    {refOutwardMatches.map(match => (
+                      <li key={match.dc_id}>
+                        <strong>{match.dc_number}</strong>
+                        <span className="muted"> · {displayDate(match.dc_date)} · {match.party_name}</span>
+                        <Button variant="secondary" disabled={refOutwardLoading} onClick={() => void loadRefOutward(match.dc_id, match.dc_number)}>
+                          Load remaining lines
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
             )}
             {dcType === 'outward_customer' && mixedSources && (
               <p className="muted">
@@ -681,11 +1238,15 @@ export function DcForm({ dcType }: { dcType: DcType }) {
                   </p>
                 )}
                 {shownLines.length > 0 && (
-              <div className="table-scroll">
-                <table>
+                  <>
+                    <p className="dc-picker-cue">
+                      <span className="dc-picker-count">{shownLines.length}</span> inward line{shownLines.length !== 1 ? 's' : ''} available &mdash; scroll to see more
+                    </p>
+                    <div className="dc-picker-viewport">
+                      <table>
                   <thead>
                     <tr>
-                      <th>Inward DC</th><th>Customer DC</th><th>Line</th><th>Part</th><th>Drawing</th>
+                      <th>Inward DC</th><th>Customer DC</th><th>Line</th><th>Part</th><th>Description</th><th>Drawing</th>
                       <th className="num">Accepted</th>
                       <th className="num">Machining rej.</th>
                       <th className="num">Sent back</th>
@@ -710,6 +1271,7 @@ export function DcForm({ dcType }: { dcType: DcType }) {
                           <td className="mono">{line.customer_dc_number || '—'}</td>
                           <td className="num">{line.line_no}</td>
                           <td>{line.part_number}</td>
+                          <td>{line.description || '—'}</td>
                           <td>{line.drawing_number ? `${line.drawing_number}${line.drawing_revision ? ` rev ${line.drawing_revision}` : ''}` : '—'}</td>
                           <td className="num">{qty(line.accepted_qty)}</td>
                           <td className="num">{qty(line.machining_rejection_qty)}</td>
@@ -736,6 +1298,7 @@ export function DcForm({ dcType }: { dcType: DcType }) {
                   </tbody>
                 </table>
               </div>
+              </>
                 )}
               </>
             )}
@@ -759,6 +1322,7 @@ export function DcForm({ dcType }: { dcType: DcType }) {
             onProductSearch={searchProducts}
             productMatches={matchesFor}
             onPickProduct={pickProduct}
+            onQuickCreate={organization?.role !== 'viewer' ? (index, term) => setQuickCreate({ index, term }) : undefined}
           />
           {dcType === 'outward_customer' && customerDcPreview.length > 0 && (
             <p className="muted dc-hint">
@@ -773,11 +1337,43 @@ export function DcForm({ dcType }: { dcType: DcType }) {
           <div className="field-grid">
             <Field label="Prepared by" value={form.prepared_by} onChange={e => set('prepared_by', e.target.value)} />
             <Field label="Authorized by" value={form.authorized_by} onChange={e => set('authorized_by', e.target.value)} />
+            <Field label={dcType === 'outward_customer' ? 'Received by' : 'Received from'} value={form.received_from} onChange={e => set('received_from', e.target.value)} />
           </div>
           <TextArea label="Remarks" value={form.remarks} onChange={e => set('remarks', e.target.value)} rows={3} />
           <p className="muted">Finalizing reserves the document number and freezes the party details as they stand today.</p>
         </Card>
+
+        {dcType === 'outward_customer' && previewBundle && (
+          <Card>
+            <h2>Preview</h2>
+            <p className="muted">
+              How the printed outward DC will look with the quantities typed above.{' '}
+              <strong>REM</strong> shows only when Declared &minus; Qty &minus; Rej Qty is greater than zero.
+            </p>
+            <div className="dc-paper-preview">
+              <DcPaper bundle={previewBundle} company={previewCompany} />
+            </div>
+          </Card>
+        )}
+
+        <div className="dc-form-actions no-print">
+          <Button variant="secondary" disabled={busy || organization?.role === 'viewer'} onClick={() => void save(false)}>
+            <Save size={16} /> Save draft
+          </Button>
+          <Button disabled={busy || organization?.role === 'viewer'} onClick={() => void save(true)}>
+            <Send size={16} /> Finalize
+          </Button>
+        </div>
       </div>
+      {quickCreate && organization && (
+        <QuickCreateProduct
+          initialName={quickCreate.term}
+          initialCode={quickCreate.term}
+          organizationId={organization.id}
+          onClose={() => setQuickCreate(null)}
+          onCreated={product => { pickProduct(quickCreate.index, product); setQuickCreate(null) }}
+        />
+      )}
     </>
   )
 }

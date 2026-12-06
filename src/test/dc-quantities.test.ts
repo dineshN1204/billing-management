@@ -1,6 +1,7 @@
 import {
   balanceInspectionOutcome,
   canDispatch,
+  dcLineBillQuantity,
   deliveryBalance,
   deliveryClosesChallan,
   deliveryPreview,
@@ -434,51 +435,40 @@ describe('Rule: every line needs a quantity greater than zero', () => {
   })
 })
 
-describe('Rule: an inward challan is complete when every line has been judged', () => {
+describe('Rule: an inward challan is complete when every line has been received', () => {
   it('is not_received before anything arrives', () => {
-    expect(inwardCompletion([{ received_qty: 0, inspection_required: true, pending_inspection_qty: 0 }]))
-      .toBe('not_received')
+    expect(inwardCompletion([{ received_qty: 0 }])).toBe('not_received')
   })
 
   it('is not_received on a challan with no lines', () => {
     expect(inwardCompletion([])).toBe('not_received')
   })
 
-  it('is awaiting_inspection while a line is unjudged', () => {
+  it('is incomplete while a line has not been received', () => {
     expect(inwardCompletion([
-      { received_qty: 200, inspection_required: true, pending_inspection_qty: 0 },
-      { received_qty: 50, inspection_required: true, pending_inspection_qty: 50 },
-    ])).toBe('awaiting_inspection')
+      { received_qty: 200 },
+      { received_qty: 0 },
+    ])).toBe('incomplete')
   })
 
-  it('is complete once every line is judged', () => {
+  it('is complete once every line has been received', () => {
     expect(inwardCompletion([
-      { received_qty: 200, inspection_required: true, pending_inspection_qty: 0 },
-      { received_qty: 50, inspection_required: true, pending_inspection_qty: 0 },
+      { received_qty: 200 },
+      { received_qty: 50 },
     ])).toBe('complete')
   })
 
-  it('does not wait on a line nobody is going to inspect', () => {
-    // 0022 made "inspection not required" accept the material on arrival, so
-    // such a line has nothing pending and must not hold the challan open.
-    expect(inwardCompletion([
-      { received_qty: 200, inspection_required: false, pending_inspection_qty: 0 },
-    ])).toBe('complete')
+  it('is complete for a single received line', () => {
+    expect(inwardCompletion([{ received_qty: 200 }])).toBe('complete')
   })
 
   it('is not_received when a whole challan arrived at zero', () => {
-    // Distinct from "complete": treating nothing pending as done would tell an
+    // Distinct from complete: treating nothing received as done would tell an
     // operator who has not recorded the receipt yet that the challan is finished.
     expect(inwardCompletion([
-      { received_qty: 0, inspection_required: true, pending_inspection_qty: 0 },
-      { received_qty: 0, inspection_required: false, pending_inspection_qty: 0 },
+      { received_qty: 0 },
+      { received_qty: 0 },
     ])).toBe('not_received')
-  })
-
-  it('still awaits inspection when one line is refused in full', () => {
-    expect(inwardCompletion([
-      { received_qty: 200, inspection_required: true, pending_inspection_qty: 100 },
-    ])).toBe('awaiting_inspection')
   })
 })
 
@@ -693,5 +683,41 @@ describe('Rule: a machining record accounts for the whole input', () => {
     const balance = machiningBalance(10, { finished: 2.3334, rejection: 0, rework: 0, scrap: 0, loss: 0 })
     expect(balance.accounted).toBe(2.333)
     expect(balance.remaining).toBe(7.667)
+  })
+})
+
+/**
+ * The bill form's prefill for a challan line.
+ *
+ * Mirrors the ceiling `bill_dc_lines` enforces: a line can only be billed up
+ * to what is still available (dispatched less already billed). The form
+ * prefills min(delivered, available), so a second bill for the same challan
+ * does not re-bill the quantity an earlier bill already consumed.
+ */
+describe('Rule: a bill line prefills what is still available to bill', () => {
+  it('prefills the delivered quantity when nothing has been billed yet', () => {
+    expect(dcLineBillQuantity(80, 80)).toBe(80)
+  })
+
+  it('caps the prefill at what is still available after a partial bill', () => {
+    // 80 delivered, 50 already billed on the first bill: only 30 remain.
+    expect(dcLineBillQuantity(80, 30)).toBe(30)
+  })
+
+  it('keeps the delivered quantity when more is available than delivered', () => {
+    expect(dcLineBillQuantity(20, 80)).toBe(20)
+  })
+
+  it('never prefills a negative quantity', () => {
+    expect(dcLineBillQuantity(-5, 80)).toBe(0)
+    expect(dcLineBillQuantity(80, -5)).toBe(0)
+  })
+
+  it('prefills zero when nothing is available', () => {
+    expect(dcLineBillQuantity(80, 0)).toBe(0)
+  })
+
+  it('falls back to delivered when availability is unknown', () => {
+    expect(dcLineBillQuantity(80, undefined)).toBe(80)
   })
 })

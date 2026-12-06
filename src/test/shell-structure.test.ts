@@ -41,7 +41,7 @@ describe('the shell is shared by both modules', () => {
   })
 
   it('routes the DC entry points through that shell', () => {
-    for (const route of ['/dc-dashboard', '/dc/inward', '/dc/outward', '/dc/ledger', '/dc/reports']) {
+    for (const route of ['/dc-dashboard', '/dc/inward', '/dc/outward', '/dc/reports']) {
       expect(main, `expected ${route} to be declared`).toContain(`path="${route}"`)
     }
   })

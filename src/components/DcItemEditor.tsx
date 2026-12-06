@@ -2,8 +2,9 @@ import { useEffect, useRef } from 'react'
 import { Plus, Trash2 } from 'lucide-react'
 import { Button } from './ui'
 import type { Customer, Product } from '../lib/types'
-import { DcItemDraft, emptyItem, type DcType } from '../lib/dc-types'
+import { DcItemDraft, emptyItem, type DcType, REJECTION_REASONS } from '../lib/dc-types'
 import { parseQty } from '../lib/dc-quantities'
+import { isExactProductMatch } from '../lib/product-search'
 
 type Party = Pick<Customer, 'id' | 'name' | 'gstin' | 'party_type'>
 
@@ -25,6 +26,7 @@ export function DcItemEditor({
   onProductSearch,
   productMatches,
   onPickProduct,
+  onQuickCreate,
   quantityIssue,
   sourceLabels,
 }: {
@@ -36,21 +38,24 @@ export function DcItemEditor({
   onProductSearch?: (index: number, term: string) => void
   productMatches?: (index: number) => Product[]
   onPickProduct?: (index: number, product: Product) => void
+  /** Opens the inline quick-create dialog when the typed part is not in the catalog. */
+  onQuickCreate?: (index: number, term: string) => void
   /** Set when the form refuses a line's quantity, so that field can be focused. */
   quantityIssue?: { index: number; seq: number } | null
   /** Describes a linked inward line, keyed by inward item id. */
   sourceLabels?: Record<string, string>
 }) {
-  function update(index: number, key: keyof DcItemDraft, value: string) {
+  function update(index: number, key: keyof DcItemDraft, value: string | number) {
     onChange(items.map((item, i) => (i === index ? { ...item, [key]: value } : item)))
   }
 
   const isOutwardCustomer = dcType === 'outward_customer'
-  // The customer's own challan number is recorded where the material arrived
-  // from, which is the inward challan. On an outward challan it arrives with
-  // the inward line the material came from, so it is not typed here.
-  const showCustomerDc = dcType === 'inward'
-  const showSource = isOutwardCustomer && Boolean(sourceLabels)
+  // The customer's own challan number is recorded on the line for every
+  // document type. On an inward challan it is where the material arrived from;
+  // on an outward challan it is the customer's reference the delivery should
+  // match — typed here on a direct outward (no inward reference), inherited
+  // from the linked line on one that answers an inward, and still editable.
+  const showCustomerDc = dcType === 'inward' || dcType === 'outward_customer'
 
   function sourceLabel(item: DcItemDraft): string | undefined {
     return item.source_inward_item_id ? sourceLabels?.[item.source_inward_item_id] : undefined
@@ -77,12 +82,14 @@ export function DcItemEditor({
             <tr>
               <th>#</th>
               <th>Part number</th>
-              <th>Description</th>
-              <th>Drawing / rev</th>
-              {showCustomerDc && <th>Customer DC no.</th>}
-              {showSource && <th>Against inward DC</th>}
+              <th>Product</th>
+              <th>Drawing</th>
+              {showCustomerDc && <th>{isOutwardCustomer ? 'Customer DC' : 'Customer DC no.'}</th>}
               <th>Unit</th>
-              <th>Quantity</th>
+              <th>Declared Qty</th>
+              <th className="num">Qty</th>
+              {isOutwardCustomer && <th className="num">Rej Qty</th>}
+              {isOutwardCustomer && <th aria-label="Reason">Rej Reason</th>}
               <th aria-label="Remove" />
             </tr>
           </thead>
@@ -97,56 +104,53 @@ export function DcItemEditor({
                     placeholder="KI-101"
                     aria-label={`Part number line ${index + 1}`}
                   />
-                  {onProductSearch && (productMatches?.(index).length ?? 0) > 0 && (
+                  {onProductSearch && item.part_number.trim().length >= 2 && (
                     <ul className="dc-product-matches">
                       {productMatches?.(index).map(product => (
                         <li key={product.id}>
                           <button type="button" onClick={() => onPickProduct?.(index, product)}>
-                            <strong>{product.name}</strong>
-                            <small>{product.product_code ?? product.hsn_code ?? product.unit}</small>
+                            <strong>{product.product_code || product.name}</strong>
+                            {product.product_code && <small>{product.name}</small>}
                           </button>
                         </li>
                       ))}
+                      {onQuickCreate && !isExactProductMatch(item.part_number, productMatches?.(index) ?? []) && (
+                        <li>
+                          <button type="button" className="dc-create-option" onClick={() => onQuickCreate(index, item.part_number.trim())}>
+                            Create "{item.part_number.trim()}" <small>add to catalog</small>
+                          </button>
+                        </li>
+                      )}
                     </ul>
                   )}
-                  <input
-                    className="dc-sub-input"
-                    value={item.customer_part_number}
-                    onChange={e => update(index, 'customer_part_number', e.target.value)}
-                    placeholder="Customer part no."
-                    aria-label={`Customer part number line ${index + 1}`}
-                  />
                 </td>
                 <td>
                   <input
                     value={item.description}
                     onChange={e => update(index, 'description', e.target.value)}
-                    placeholder="Component description"
+                    placeholder="Product name"
                     aria-label={`Description line ${index + 1}`}
                   />
                 </td>
                 <td className="dc-drawing-cell">
                   <input value={item.drawing_number} onChange={e => update(index, 'drawing_number', e.target.value)} placeholder="Drawing" aria-label={`Drawing number line ${index + 1}`} />
-                  <input className="dc-sub-input" value={item.drawing_revision} onChange={e => update(index, 'drawing_revision', e.target.value)} placeholder="Rev" aria-label={`Drawing revision line ${index + 1}`} />
                 </td>
-                {/* One inward challan of ours can carry material from several of
-                    the customer's own challans, so their number belongs on the
-                    line. It is what the outward challan later prints. */}
+                {/* The customer's own challan number. On an inward challan it
+                    is where the material arrived from; on an outward challan it
+                    is the reference the delivery matches — typed on a direct
+                    outward, inherited from the linked line on one that answers
+                    an inward. It is what prints on the outward challan. */}
                 {showCustomerDc && (
-                  <td>
+                  <td className="dc-customerdc-cell">
                     <input
                       value={item.customer_dc_number}
                       onChange={e => update(index, 'customer_dc_number', e.target.value)}
                       placeholder="CUST-4411"
                       aria-label={`Customer DC number line ${index + 1}`}
                     />
-                  </td>
-                )}
-                {showSource && (
-                  <td className="dc-source-cell">
-                    {item.source_inward_item_id
-                      ? sourceLabel(item) ?? <span className="muted">Linked</span>
-                      : <span className="muted">Not linked</span>}
+                    {isOutwardCustomer && item.source_inward_item_id && sourceLabel(item) && (
+                      <small className="muted dc-source-hint">from {sourceLabel(item)}</small>
+                    )}
                   </td>
                 )}
 
@@ -164,11 +168,73 @@ export function DcItemEditor({
                     onChange={e => update(index, 'declared_qty', e.target.value)}
                     inputMode="decimal"
                     placeholder="0"
-                    aria-label={`Quantity line ${index + 1}`}
+                    aria-label={`Declared qty line ${index + 1}`}
                     aria-invalid={quantityIssue?.index === index || undefined}
                     ref={el => { qtyInputs.current[index] = el }}
                   />
                 </td>
+                {isOutwardCustomer && (
+                  <td className="dc-qty-input-cell num">
+                    <input
+                      className={`dc-qty-input${quantityIssue?.index === index ? ' invalid' : ''}`}
+                      value={item.qty ?? ''}
+                      onChange={e => update(index, 'qty', e.target.value)}
+                      inputMode="decimal"
+                      placeholder="0"
+                      aria-label={`Qty line ${index + 1}`}
+                      aria-invalid={quantityIssue?.index === index || undefined}
+                    />
+                  </td>
+                )}
+                {isOutwardCustomer && (
+                  <td className="dc-qty-input-cell num">
+                    <input
+                      className={`dc-qty-input${quantityIssue?.index === index ? ' invalid' : ''}`}
+                      value={item.rejected_qty ?? ''}
+                      onChange={e => update(index, 'rejected_qty', e.target.value)}
+                      inputMode="decimal"
+                      placeholder="0"
+                      aria-label={`Rejected qty line ${index + 1}`}
+                      aria-invalid={quantityIssue?.index === index || undefined}
+                    />
+                  </td>
+                )}
+                {isOutwardCustomer && (
+                  <td className="dc-reason-cell">
+                    <select
+                      className="dc-reason-select"
+                      value={REJECTION_REASONS.includes(item.rejection_reason)
+                        ? item.rejection_reason
+                        : item.rejection_reason === 'Other'
+                          ? 'Other'
+                          : ''}
+                      onChange={e => {
+                        const val = e.target.value
+                        onChange(items.map((item, i) =>
+                          i === index
+                            ? val === 'Other'
+                              ? { ...item, rejection_reason: 'Other' }
+                              : { ...item, rejection_reason: val, rejection_reason_other: '' }
+                            : item
+                        ))
+                      }}
+                      aria-label={`Rejection reason line ${index + 1}`}>
+                      <option value="">—</option>
+                      <option value="Other">Other</option>
+                      {REJECTION_REASONS.map(reason => (
+                        <option key={reason} value={reason}>{reason}</option>
+                      ))}
+                    </select>
+                    {item.rejection_reason === 'Other' && (
+                      <input
+                        className="dc-reason-other-input"
+                        value={item.rejection_reason_other}
+                        onChange={e => update(index, 'rejection_reason_other', e.target.value)}
+                        placeholder="Specify rejection reason"
+                        aria-label={`Custom rejection reason line ${index + 1}`} />
+                    )}
+                  </td>
+                )}
                 <td>
                   <Button
                     variant="ghost"

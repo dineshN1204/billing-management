@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Download, Receipt, Search as SearchIcon } from 'lucide-react'
-import { Button, Card, EmptyState, JobStatus, Loading, PageTitle, Pagination, Status } from '../components/ui'
+import { Button, Card, EmptyState, JobStatus, Loading, PageTitle, Pagination, Status, OutwardStatus } from '../components/ui'
 import { useAuth } from '../lib/auth'
 import { dcApi } from '../lib/dc-api'
-import { type DcSearchHit } from '../lib/dc-types'
+import { type DcSearchHit, type DcStatus } from '../lib/dc-types'
 import { qty } from '../lib/dc-quantities'
 import { challanPath } from '../lib/navigation'
 import { describeError, displayDate } from '../lib/format'
@@ -130,13 +130,17 @@ export function DcSearch() {
                       <td><Link to={`/customers/${hit.party_id}`}>{hit.party_name}</Link></td>
                       <td className="num">{hit.line_count}</td>
                       <td className="num">{qty(hit.total_quantity)}</td>
-                      <td><Status value={hit.status} /></td>
+                      <td>
+                        {hit.dc_type === 'outward_customer'
+                          ? <OutwardStatus value={hit.status as DcStatus} />
+                          : <Status value={hit.status} />}
+                      </td>
                        <td>
                         {hit.job_status
                           ? <JobStatus value={hit.job_status} />
                           : '—'}
                       </td>
-                      <td className="muted">{hit.matched_on ?? '—'}</td>
+                      <td className="muted">{hit.matched_on ? displayDate(hit.matched_on) : '—'}</td>
                       {/* Searching a customer's DC number and landing on the
                           outward challan is the point of that search, so the
                           next step - raising the bill for it - is offered here

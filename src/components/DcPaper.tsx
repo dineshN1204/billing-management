@@ -1,18 +1,21 @@
-import type { ReactNode } from 'react'
 import type { DcBundle, DcItem } from '../lib/dc-types'
 import { DC_TYPE_TITLE } from '../lib/dc-types'
-import { displayDate } from '../lib/format'
-import { mergeMachiningRows, qty } from '../lib/dc-quantities'
+import { displayDate, displayDateTime } from '../lib/format'
+import { MachiningMergeRow, mergeMachiningRows, qty } from '../lib/dc-quantities'
 
 type Company = { name: string; gstin?: string | null; address?: string | null; phone?: string | null; email?: string | null }
 
+// Declared = the Declared Qty typed on this outward DC line.
+export const declaredOf = (item: { declared_qty: number }): number => item.declared_qty
+
+export const remainingOf = (item: { declared_qty: number; qty_dispatched: number; rejected_qty: number }): number =>
+  Math.max(0, item.declared_qty - item.qty_dispatched - item.rejected_qty)
+
+export const showRemaining = (items: Array<{ declared_qty: number; qty_dispatched: number; rejected_qty: number }>): boolean =>
+  items.some(item => remainingOf(item) > 0)
+
 const label = (text: string) => <span className="dc-label">{text}</span>
 const val = (value: string | null | undefined, fallback = '—') => (
-  <span>{value && value.trim() ? value : fallback}</span>
-)
-
-/** Same as val(), but when the fallback is itself already a rendered node. */
-const valNode = (value: string | null | undefined, fallback: ReactNode) => (
   <span>{value && value.trim() ? value : fallback}</span>
 )
 
@@ -37,19 +40,27 @@ function Row({ label: text, value }: { label: string; value: string | null | und
  * a document that gets filed, signed and sometimes attached to a vehicle, so it
  * is laid out as a document rather than as an application screen.
  */
-export function DcPaper({ bundle, company }: { bundle: DcBundle; company: Company }) {
+export function DcPaper({ bundle, company, pendingMachining }: { bundle: DcBundle; company: Company; pendingMachining?: MachiningMergeRow[] }) {
   const d = bundle.document
   const isInward = d.dc_type === 'inward'
-  const hasInspection = isInward && bundle.items.some(i => i.inspection_required)
+  // Saved machining results plus any pending (unsaved) form input. Pending
+  // results take precedence per line so the preview shows what the operator
+  // just typed, matching what the downloaded PDF will contain.
+  const savedMachiningRows = mergeMachiningRows(bundle.machining_results, id => bundle.items?.find(i => i.id === id)?.line_no, id => bundle.items?.find(i => i.id === id)?.declared_qty)
+  const allMachiningRows = pendingMachining && pendingMachining.length > 0
+    ? mergePendingWithSaved(pendingMachining, savedMachiningRows)
+    : savedMachiningRows
   // Same gate as the PDF, so what the customer is shown before the download is
   // what the downloaded file contains.
-  const hasMachining = d.dc_type === 'outward_customer' && bundle.machining_results.length > 0
+  const hasMachining = d.dc_type === 'outward_customer' && allMachiningRows.length > 0
+  // Only print the rejection columns on an outward challan when at least one
+  // line actually has a rejected quantity; otherwise the empty columns add noise.
+  const showRejection = d.dc_type === 'outward_customer'
+    && bundle.items.some(item => (item.rejected_qty ?? 0) > 0)
   // What the customer signed for at the other end. Rendered only once there is
   // something to sign, so a challan printed at dispatch time is not carrying an
   // empty block that implies the delivery was confirmed and merely not recorded.
-  const hasDelivery = d.dc_type === 'outward_customer'
-    && Boolean(d.proof_of_delivery_ref || d.receiver_name || d.actual_delivery_at)
-
+  const hasDelivery = false
   // Every customer DC number this challan touches: the ones on its own lines,
   // and the ones behind the lines it drew from. Always a list, because one
   // inward challan can carry material from several of the customer's own
@@ -73,31 +84,31 @@ export function DcPaper({ bundle, company }: { bundle: DcBundle; company: Compan
 
   // Transport details run full-width on their own (inward challans have no
   // delivery block). When a delivery block exists, the two sit side by side so
-  // the document does not grow a second page just to hold it.
-  const transportSection = (
+  // the document does not grow a second page just to hold it. Rows that have no
+  // value are left off entirely - a dash reads as a gap in the record.
+  const transportRows: Array<[string, string | null]> = [
+    ['Mode', d.mode_of_transport],
+    ['Transporter', d.transporter_name],
+    ['Vehicle', d.vehicle_number],
+    ['Driver', d.driver_name],
+    ['Driver contact', d.driver_contact],
+    ['LR / docket', d.lr_number ?? d.docket_number],
+    ['E-way bill', d.eway_bill_number],
+    ['Packages', d.package_count === null || d.package_count === 0 ? null : String(d.package_count)],
+  ].filter(([, value]) => Boolean(value && value.trim())) as Array<[string, string]>
+
+  const transportSection = transportRows.length > 0 ? (
     <section className="dc-transport">
       {label('TRANSPORT DETAILS')}
       <dl>
-        <dt>Mode</dt><dd>{val(d.mode_of_transport)}</dd>
-        <dt>Transporter</dt><dd>{val(d.transporter_name)}</dd>
-        <dt>Vehicle</dt><dd>{val(d.vehicle_number)}</dd>
-        <dt>LR / docket</dt><dd>{valNode(d.lr_number, val(d.docket_number))}</dd>
-        <dt>E-way bill</dt><dd>{val(d.eway_bill_number)}</dd>
-      </dl>
-    </section>
-  )
-
-  const deliverySection = hasDelivery ? (
-    <section className="dc-transport">
-      {label('DELIVERY')}
-      <dl>
-        <dt>Dispatched at</dt><dd>{d.dispatch_at ? new Date(d.dispatch_at).toLocaleString('en-IN') : '—'}</dd>
-        <dt>Delivered at</dt><dd>{d.actual_delivery_at ? new Date(d.actual_delivery_at).toLocaleString('en-IN') : '—'}</dd>
-        <dt>Proof of delivery</dt><dd>{val(d.proof_of_delivery_ref)}</dd>
-        <dt>Received by</dt><dd>{val(d.receiver_name)}</dd>
+        {transportRows.map(([text, value]) => (
+          <div key={text}><dt>{text}</dt><dd>{value}</dd></div>
+        ))}
       </dl>
     </section>
   ) : null
+
+
 
   return (
     <div className="dc-paper">
@@ -113,7 +124,13 @@ export function DcPaper({ bundle, company }: { bundle: DcBundle; company: Compan
           <h2>{DC_TYPE_TITLE[d.dc_type]}</h2>
           <p className="dc-number">{d.dc_number}</p>
           <p>{displayDate(d.dc_date)}</p>
-          <p className="dc-status">{d.status.replaceAll('_', ' ')}</p>
+          <p className="dc-status">
+            {d.dc_type === 'outward_customer' && d.status !== 'draft'
+              ? bundle.items.some(item => remainingOf(item) > 0)
+                ? 'Partially delivered'
+                : 'Delivered'
+              : d.status.replaceAll('_', ' ')}
+          </p>
           {d.cancelled_at && <p className="dc-cancelled">CANCELLED</p>}
         </div>
       </header>
@@ -136,86 +153,65 @@ export function DcPaper({ bundle, company }: { bundle: DcBundle; company: Compan
       <section className="dc-references">
         <dl>
           <Row label={d.dc_type === 'inward' ? 'Customer DC no.' : 'Against customer DC'} value={customerDcNumbers.join(', ')} />
+          {isInward && <Row label="Material receipt type" value={d.receipt_type ?? ''} />}
+          {isInward && <Row label="Notes from the customer DC" value={d.external_notes ?? ''} />}
           <Row label="Purchase order" value={d.purchase_order_no ?? ''} />
           <Row label="Financial year" value={d.financial_year ?? ''} />
         </dl>
         <dl>
           <Row label="Purpose" value={d.purpose ?? d.movement_type ?? d.delivery_purpose ?? ''} />
-          <Row label="Required by" value={d.expected_arrival_at ? new Date(d.expected_arrival_at).toLocaleDateString('en-IN') : ''} />
+          <Row label="Required by" value={d.expected_arrival_at ? displayDate(d.expected_arrival_at) : ''} />
         </dl>
       </section>
 
+      {label('ITEMS')}
       <table className="dc-items">
         <thead>
           <tr>
-            <th>#</th><th>Part number</th><th>Customer DC</th><th>Description</th><th>Drawing</th>
-            {/* The receipt quantities the party signs for. Shortage and the
-                inspection state stay on the screen and in the receipt summary
-                below - neither is mandatory on the paper. */}
-            {isInward
-              ? <>
+            <th>#</th><th>Part no.</th><th>Cust DC</th><th>desc</th><th>draw no.</th>
+            {isInward ? <th className="num">qty</th> : (
+              <>
                 <th className="num">Declared</th>
-                <th className="num">Received</th>
-                <th className="num">Accepted</th>
-                <th className="num">Rejected</th>
+                <th className="num">Qty</th>
+                {showRejection && <th className="num">Rej Qty</th>}
+                {showRejection && <th>Rej Reason</th>}
+                {showRemaining(bundle.items) && <th className="num">Rem</th>}
               </>
-              : <th className="num">Quantity</th>}
+            )}
             <th>Unit</th>
           </tr>
         </thead>
         <tbody>
-          {bundle.items.map((item, index) => (
-            <tr key={item.id}>
-              <td>{index + 1}</td>
-              <td>
-                <strong>{item.part_number}</strong>
-                {item.customer_part_number && <small>Cust: {item.customer_part_number}</small>}
-              </td>
-              {/* Which of the customer's own challans this material arrived on.
-                  Printed per line on an outward challan too, so the customer can
-                  match the delivery against the challans they actually sent. */}
-              <td className="mono">{item.customer_dc_number || item.source_inward_customer_dc_number || ''}</td>
-              <td>{val(item.description, '')}</td>
-              <td>{item.drawing_number ? `${item.drawing_number}${item.drawing_revision ? ` (Rev ${item.drawing_revision})` : ''}` : ''}</td>
-              {isInward
-                ? <>
-                  <td className="num">{qty(item.declared_qty)}</td>
-                  <td className="num">{qty(item.received_qty)}</td>
-                  <td className="num">{qty(item.accepted_qty)}</td>
-                  <td className="num">{qty(item.rejected_qty)}</td>
-                </>
-                : <td className="num">{qty(item.qty_dispatched)}</td>}
-              <td>{item.unit}</td>
-            </tr>
-          ))}
+          {bundle.items.map((item, index) => {
+            const remaining = remainingOf(item)
+            return (
+              <tr key={item.id}>
+                <td>{index + 1}</td>
+                <td>
+                  <strong>{item.part_number}</strong>
+                  {item.customer_part_number && <small>Cust: {item.customer_part_number}</small>}
+                </td>
+                {/* Which of the customer's own challans this material arrived on.
+                    Printed per line on an outward challan too, so the customer can
+                    match the delivery against the challans they actually sent. */}
+                <td className="mono">{item.customer_dc_number || item.source_inward_customer_dc_number || ''}</td>
+                <td>{val(item.description, '')}</td>
+                <td>{item.drawing_number ? `${item.drawing_number}${item.drawing_revision ? ` (Rev ${item.drawing_revision})` : ''}` : ''}</td>
+                {isInward
+                  ? <td className="num">{qty(item.declared_qty)}</td>
+                  : <>
+                    <td className="num">{qty(item.declared_qty)}</td>
+                    <td className="num">{qty(item.qty_dispatched)}</td>
+                    {showRejection && <td className="num">{qty(item.rejected_qty)}</td>}
+                    {showRejection && <td>{item.rejection_reason ?? ''}</td>}
+                    {showRemaining(bundle.items) && <td className="num">{qty(remaining)}</td>}
+                  </>}
+                <td>{item.unit}</td>
+              </tr>
+            )
+          })}
         </tbody>
       </table>
-
-      {hasInspection && (
-        <section className="dc-inspection-summary">
-          {label('RECEIPT AND INSPECTION SUMMARY')}
-          <table className="dc-items compact">
-            <thead>
-              <tr>
-                <th>Part number</th><th className="num">Received</th><th className="num">Accepted</th>
-                <th className="num">Rejected</th><th className="num">Rework</th><th className="num">Pending inspection</th>
-              </tr>
-            </thead>
-            <tbody>
-              {bundle.items.map(item => (
-                <tr key={item.id}>
-                  <td>{item.part_number}</td>
-                  <td className="num">{qty(item.received_qty)}</td>
-                  <td className="num">{qty(item.accepted_qty)}</td>
-                  <td className="num">{qty(item.rejected_qty)}</td>
-                  <td className="num">{qty(item.rework_qty)}</td>
-                  <td className="num">{qty(item.pending_inspection_qty)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      )}
 
       {hasMachining && (
         <section className="dc-machining-summary">
@@ -223,14 +219,14 @@ export function DcPaper({ bundle, company }: { bundle: DcBundle; company: Compan
           <table className="dc-items compact">
             <thead>
               <tr>
-                <th className="mono">Line</th><th>Part number</th><th>Operation</th><th className="num">Quantity</th>
+                <th className="mono">Line</th><th>Part no.</th><th>Operation</th><th className="num">Qty</th>
                 <th className="num">Finished</th><th className="num">Rejected</th>
                 <th className="num">Rework</th><th className="num">Scrap</th>
                 <th className="num">Loss</th><th className="num">Remaining</th>
               </tr>
             </thead>
             <tbody>
-              {mergeMachiningRows(bundle.machining_results, id => bundle.items?.find(i => i.id === id)?.line_no).map((row, index) => (
+              {allMachiningRows.map((row, index) => (
                 <tr key={`${row.sourceDcItemId ?? row.partNumber}-${index}`}>
                 <td className="mono">{row.lineNo ?? '—'}</td>
                   <td>{row.partNumber}</td>
@@ -255,8 +251,46 @@ export function DcPaper({ bundle, company }: { bundle: DcBundle; company: Compan
         </section>
       )}
 
+        {/* Full per-batch machining history, below the merged tally. Each row is
+            one recorded batch, shown with its creation date and time so the
+            customer can see every operation that was performed on this DC. */}
+        {bundle.machining_results.length > 0 && (
+          <section className="dc-machining-summary">
+            {label('MACHINING HISTORY')}
+            <table className="dc-items compact">
+              <thead>
+                <tr>
+                  <th className="num">Line</th><th>Part no.</th><th>Operation</th><th className="num">Inp qty</th><th className="num">Finished</th><th className="num">Rejected</th><th className="num">Rework</th><th className="num">Scrap</th><th className="num">Loss</th><th className="num">Rem</th><th>Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...bundle.machining_results]
+                  .sort((a, b) => a.created_at.localeCompare(b.created_at))
+                  .map(result => {
+                    const line = bundle.items.find(i => i.id === result.source_dc_item_id)?.line_no
+                    return (
+                      <tr key={result.id}>
+                        <td className="num">{line ?? '—'}</td>
+                        <td>{result.part_number}</td>
+                        <td>{result.operation}</td>
+                        <td className="num">{qty(result.input_quantity)} {result.input_unit}</td>
+                        <td className="num">{qty(result.accepted_output_quantity)} {result.output_unit}</td>
+                        <td className="num">{qty(result.machining_rejection_quantity)}</td>
+                        <td className="num">{qty(result.rework_quantity)}</td>
+                        <td className="num">{qty(result.scrap_quantity)}</td>
+                        <td className="num">{qty(result.process_loss_quantity)}</td>
+                        <td className="num">{qty(result.remaining_quantity)}</td>
+                        <td>{displayDateTime(result.created_at)}</td>
+                      </tr>
+                    )
+                  })}
+              </tbody>
+            </table>
+          </section>
+        )}
+
       {hasDelivery ? (
-        <div className="dc-transport-delivery">{transportSection}{deliverySection}</div>
+        <div className="dc-transport-delivery">{transportSection}</div>
       ) : transportSection}
 
       {(d.remarks || d.unloading_remarks || d.cancel_reason) && (
@@ -277,9 +311,8 @@ export function DcPaper({ bundle, company }: { bundle: DcBundle; company: Compan
           <span className="line" />{label('Authorized by')}
         </div>
         <div>
-          {/* Received by stays empty on purpose: the party signs here by hand. */}
-          <span className="sig-name" />
-          <span className="line" />{label(isInward ? 'Received by (party)' : 'Receiver (party)')}
+          <span className="sig-name">{val(d.receiver_name, '')}</span>
+          <span className="line" />{label(isInward ? 'Received from' : 'Received by')}
         </div>
       </div>
 
@@ -297,4 +330,25 @@ export function inspectionBadge(item: DcItem) {
   if (item.inspection_status === 'rework_required') return <span className="status status-warning">Rework required</span>
   if (item.inspection_status === 'partially_inspected') return <span className="status status-warning">Partially inspected</span>
   return <span className="status status-neutral">Pending inspection</span>
+}
+
+/**
+ * Merge pending (unsaved) machining rows with saved rows. For each line
+ * (identified by source_dc_item_id or line number), the pending row takes
+ * precedence so the preview shows what the operator just typed.
+ */
+function mergePendingWithSaved(
+  pending: MachiningMergeRow[],
+  saved: MachiningMergeRow[],
+): MachiningMergeRow[] {
+  const byKey = new Map<string, MachiningMergeRow>()
+  for (const row of saved) {
+    const key = row.sourceDcItemId ?? `line-${row.lineNo}`
+    byKey.set(key, row)
+  }
+  for (const row of pending) {
+    const key = row.sourceDcItemId ?? `line-${row.lineNo}`
+    byKey.set(key, row) // pending overrides saved
+  }
+  return Array.from(byKey.values())
 }

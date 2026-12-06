@@ -1,4 +1,5 @@
 import Decimal from 'decimal.js'
+import { today as localToday } from './format'
 import type { BillPayloadItem } from './types'
 
 export function calculateBill(items: BillPayloadItem[], mode: 'intra' | 'inter') {
@@ -73,4 +74,56 @@ export function billRemaining(bill: {
 }): number {
   if (Number.isFinite(bill.remaining_amount)) return bill.remaining_amount as number
   return Math.max(0, bill.grand_total - (bill.paid_amount ?? 0))
+}
+
+/**
+ * The standard payment collection period in days. A bill's payment deadline is
+ * its bill date plus this many days. The organization stores its own term in
+ * `organizations.payment_term_days`; this is the fallback when that value has
+ * not loaded yet (e.g. a page that has only a bill, not the organization).
+ */
+export const DEFAULT_PAYMENT_TERM_DAYS = 45
+
+/** `YYYY-MM-DD` (local) -> Date at local midnight, so date math never crosses UTC. */
+function parseLocalDate(dateStr: string): Date {
+  const [year = 0, month = 1, day = 1] = dateStr.split('-').map(Number)
+  return new Date(year, month - 1, day)
+}
+
+/**
+ * The day a bill's payment is due: its bill date plus the collection term.
+ * Returns `YYYY-MM-DD` in local time, the same format the rest of the app uses.
+ */
+export function paymentDeadline(billDate: string, termDays = DEFAULT_PAYMENT_TERM_DAYS): string {
+  const date = parseLocalDate(billDate)
+  date.setDate(date.getDate() + termDays)
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+/**
+ * How many days a bill is past its payment deadline, or 0 when it is not
+ * overdue. A bill is overdue only when it still has an amount outstanding and
+ * its deadline is strictly before today; a bill whose deadline is today is not
+ * overdue yet.
+ */
+export function daysOverdue(
+  bill: {
+    bill_date: string
+    payment_status: 'paid' | 'partial' | 'unpaid'
+    grand_total: number
+    paid_amount?: number | null
+    remaining_amount?: number | null
+  },
+  todayStr = localToday(),
+  termDays = DEFAULT_PAYMENT_TERM_DAYS,
+): number {
+  if (bill.payment_status === 'paid') return 0
+  if (billRemaining(bill) <= 0) return 0
+  const deadline = parseLocalDate(paymentDeadline(bill.bill_date, termDays))
+  const todayDate = parseLocalDate(todayStr)
+  const days = Math.floor((todayDate.getTime() - deadline.getTime()) / 86_400_000)
+  return days > 0 ? days : 0
 }

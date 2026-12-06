@@ -1,43 +1,38 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Download, Filter, Plus } from 'lucide-react'
-import { Button, Card, EmptyState, JobStatus, Loading, PageTitle, Pagination, Status } from '../components/ui'
+import { Button, Card, DateInput, EmptyState, JobStatus, Loading, PageTitle, Pagination, Status, OutwardStatus } from '../components/ui'
+import { SortableTh } from '../components/SortableTh'
 import { useAuth } from '../lib/auth'
 import { dcApi, type DcListRow } from '../lib/dc-api'
-import { DC_TYPE_DESCRIPTION, DC_TYPE_LABEL, JOB_STATUS_LABEL, type DcJobStatus, type DcType } from '../lib/dc-types'
+import { DC_TYPE_DESCRIPTION, DC_TYPE_LABEL, JOB_STATUS_LABEL, JOB_WIP_STATUSES, OUTWARD_PARTIAL_STATUSES, OUTWARD_STATUS_LABEL, type DcJobStatus, type DcStatus, type DcType } from '../lib/dc-types'
 import { qty } from '../lib/dc-quantities'
 import { challanPath } from '../lib/navigation'
 import { buildCsv, downloadCsv } from '../lib/csv'
 import { describeError, displayDate } from '../lib/format'
 
+/** Map an inward job status to its display label for the outward list indicator. */
+const jobStatusLabel = (s: DcJobStatus | null): string => (s ? JOB_STATUS_LABEL[s] : '—')
+
 const PAGE_SIZE = 25
 
-/**
- * The stored status an inward challan can actually reach. It is written once,
- * when the challan is issued, and nothing ever moves it - offering
- * `dispatched` or `delivered` on the inward register can only ever return an
- * empty table, which reads like a bug. The work itself is the job status.
- */
-const RECEIPT_STATUSES = [
-  { value: 'draft', label: 'Draft' },
-  { value: 'issued', label: 'Issued' },
-  { value: 'cancelled', label: 'Cancelled' },
-]
-
-/**
- * An outward challan *is* its own delivery, so `confirm_delivery` does move
+/** An outward challan *is* its own delivery, so `confirm_delivery` does move
  * its stored status through dispatched, partially delivered and delivered.
+ * On screen these collapse to two delivery labels: 'Partially Delivered'
+ * and 'Delivered'. Draft and cancelled stay visible.
  */
-const MOVEMENT_STATUSES = [
-  { value: 'draft', label: 'Draft' },
-  { value: 'issued', label: 'Issued' },
-  { value: 'dispatched', label: 'Dispatched' },
-  { value: 'partially_delivered', label: 'Partially delivered' },
-  { value: 'delivered', label: 'Delivered' },
-  { value: 'cancelled', label: 'Cancelled' },
+const OUTWARD_FILTERS: Array<{ value: string; label: string; matches: DcStatus[] }> = [
+  { value: 'draft', label: 'Draft', matches: ['draft'] },
+  { value: 'partial', label: 'Partially Delivered', matches: OUTWARD_PARTIAL_STATUSES },
+  { value: 'delivered', label: 'Delivered', matches: ['delivered'] },
+  { value: 'cancelled', label: 'Cancelled', matches: ['cancelled'] },
 ]
 
-const JOB_STATUSES: DcJobStatus[] = ['not_started', 'in_progress', 'partially_delivered', 'delivered']
+/** Inward job statuses collapse to 'Work in process' and 'Delivered'. */
+const INWARD_JOB_FILTERS: Array<{ value: string; label: string; matches: DcJobStatus[] }> = [
+  { value: 'wip', label: 'Work in process', matches: JOB_WIP_STATUSES },
+  { value: 'delivered', label: 'Delivered', matches: ['delivered'] },
+]
 
 /** The customer's own challan numbers, joined for a single cell. */
 function customerDcs(row: DcListRow): string[] {
@@ -57,8 +52,10 @@ export function DcList({ dcType, title, eyebrow }: { dcType: DcType; title: stri
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
+  /** The sort order for the Date column: newest first by default. */
+  const [dateDir, setDateDir] = useState<'asc' | 'desc'>('desc')
 
-  useEffect(() => { setPage(1) }, [search, status, jobStatus, from, to])
+  useEffect(() => { setPage(1) }, [search, status, jobStatus, from, to, dateDir])
 
   useEffect(() => {
     if (!organization) return
@@ -66,17 +63,29 @@ export function DcList({ dcType, title, eyebrow }: { dcType: DcType; title: stri
     setLoading(true)
     void (async () => {
       try {
-        const data = await dcApi.register(organization.id, { dc_type: dcType, from, to, status, job_status: jobStatus })
+        // Status and job status are filtered client-side below because their
+        // labels collapse multiple stored values into one (e.g. 'Partially
+        // Delivered' matches issued/dispatched/partially_delivered).
+        const data = await dcApi.register(organization.id, { dc_type: dcType, from, to })
         const term = search.trim().toLowerCase()
-        const filtered = term
+        let filtered = term
           ? data.filter(row =>
             row.dc_number.toLowerCase().includes(term) ||
             row.party_name.toLowerCase().includes(term) ||
             (row.party_gstin ?? '').toLowerCase().includes(term) ||
-            // The customer DC numbers live on the lines, and the register only
-            // holds the document row, so they come through the RPC's aggregate.
             customerDcs(row).some(value => value.toLowerCase().includes(term)))
           : data
+        // Collapse stored statuses into the screen labels.
+        if (dcType === 'outward_customer' && status) {
+          const option = OUTWARD_FILTERS.find(o => o.value === status)
+          const matches = option?.matches ?? []
+          filtered = filtered.filter(row => matches.includes(row.status as DcStatus))
+        }
+        if (dcType === 'inward' && jobStatus) {
+          const option = INWARD_JOB_FILTERS.find(o => o.value === jobStatus)
+          const matches = option?.matches ?? [jobStatus as DcJobStatus]
+          filtered = filtered.filter(row => matches.includes(row.job_status as DcJobStatus))
+        }
         if (active) { setRows(filtered); setError('') }
       } catch (cause) {
         if (active) setError(describeError(cause, 'Could not load challans.'))
@@ -87,19 +96,27 @@ export function DcList({ dcType, title, eyebrow }: { dcType: DcType; title: stri
     return () => { active = false }
   }, [organization, dcType, search, status, jobStatus, from, to])
 
-  const paged = useMemo(() => rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), [rows, page])
+  // The register is fetched in full and filtered client-side, so the date sort
+  // is applied here before pagination.
+  const sorted = useMemo(() => {
+    const arr = [...rows]
+    arr.sort((a, b) => dateDir === 'asc'
+      ? a.dc_date.localeCompare(b.dc_date)
+      : b.dc_date.localeCompare(a.dc_date))
+    return arr
+  }, [rows, dateDir])
+  const paged = useMemo(() => sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), [sorted, page])
   const newPath = dcType === 'inward' ? '/dc/inward/new' : '/dc/outward/new'
 
   const detailPath = (row: DcListRow) => challanPath(row.id, row.dc_type)
 
   function exportCsv() {
-    // Only the inward register carries a job status, so only it carries the
-    // column. An outward challan is its own delivery and has none.
-    const withJob = dcType === 'inward'
-    const header = ['DC number', 'Customer DC', 'Type', 'Date', 'Status', ...(withJob ? ['Job status'] : []), 'Party', 'Lines', 'Quantity']
+    const header = ['DC number', 'Customer DC', 'Type', 'Date', 'Status', 'Party', 'Lines', 'Quantity']
     const body = rows.map(row => [
       row.dc_number, customerDcs(row).join(' / '), row.dc_type, row.dc_date,
-      row.status, ...(withJob ? [row.job_status ?? ''] : []),
+      dcType === 'outward_customer'
+        ? OUTWARD_STATUS_LABEL[row.status as DcStatus]
+        : JOB_STATUS_LABEL[row.job_status as DcJobStatus] ?? row.status,
       row.party_name, row.line_count, row.total_quantity,
     ])
     downloadCsv(`dc-${dcType}-register`, buildCsv(header, body))
@@ -147,20 +164,24 @@ export function DcList({ dcType, title, eyebrow }: { dcType: DcType; title: stri
             </button>
           </div>
           <div id="dc-list-filters" className={`dc-list-filters ${filterOpen ? 'open' : ''}`}>
-            <select aria-label="DC status" value={status} onChange={e => setStatus(e.target.value)}>
-              <option value="">All DC statuses</option>
-              {(dcType === 'inward' ? RECEIPT_STATUSES : MOVEMENT_STATUSES).map(option => (
-                <option key={option.value} value={option.value}>{option.label}</option>
-              ))}
-            </select>
-            {dcType === 'inward' && (
-              <select aria-label="Job status" value={jobStatus} onChange={e => setJobStatus(e.target.value)}>
-                <option value="">All job statuses</option>
-                {JOB_STATUSES.map(value => <option key={value} value={value}>{JOB_STATUS_LABEL[value]}</option>)}
+            {dcType === 'outward_customer' && (
+              <select aria-label="DC status" value={status} onChange={e => setStatus(e.target.value)}>
+                <option value="">All DC statuses</option>
+                {OUTWARD_FILTERS.map(option => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
               </select>
             )}
-            <label className="inline-control">From <input type="date" value={from} onChange={e => setFrom(e.target.value)} /></label>
-            <label className="inline-control">To <input type="date" value={to} onChange={e => setTo(e.target.value)} /></label>
+            {dcType === 'inward' && (
+              <select aria-label="Status" value={jobStatus} onChange={e => setJobStatus(e.target.value)}>
+                <option value="">All statuses</option>
+                {INWARD_JOB_FILTERS.map(value => (
+                  <option key={value.value} value={value.value}>{value.label}</option>
+                ))}
+              </select>
+            )}
+            <label className="inline-control">From <DateInput value={from} onChange={setFrom} /></label>
+            <label className="inline-control">To <DateInput value={to} onChange={setTo} /></label>
           </div>
         </div>
         {error && <p role="alert" className="error-box">{error}</p>}
@@ -177,12 +198,11 @@ export function DcList({ dcType, title, eyebrow }: { dcType: DcType; title: stri
               <table>
                 <thead>
                   <tr>
-                    <th>DC number</th><th>Customer DC</th><th>Date</th><th>Party</th>
+                    <th>DC number</th><th>Customer DC</th><SortableTh label="Date" active direction={dateDir} onToggle={() => setDateDir(d => d === 'asc' ? 'desc' : 'asc')} /><th>Party</th>
                     {dcType === 'outward_customer' && <th>Answers inward</th>}
                     <th className="num">Lines</th><th className="num">Quantity</th>
 
-                    <th>DC status</th>
-                    {dcType === 'inward' && <th>Job status</th>}
+                    <th>Status</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -194,16 +214,25 @@ export function DcList({ dcType, title, eyebrow }: { dcType: DcType; title: stri
                       <td><Link to={`/customers/${row.party_id}`}>{row.party_name}</Link></td>
                       {dcType === 'outward_customer' && (
                         <td className="mono">
-                          {row.reference_inward_number
+                          {row.reference_inward_number && row.reference_inward_dc_id
                             ? <Link to={`/dc/inward/${row.reference_inward_dc_id}`}>{row.reference_inward_number}</Link>
-                            : '—'}
+                            : row.reference_inward_number ?? '—'}
                         </td>
                       )}
                       <td className="num">{row.line_count}</td>
                       <td className="num">{qty(row.total_quantity)}</td>
 
-                      <td><Status value={row.status} /></td>
-                      {dcType === 'inward' && <td><JobStatus value={row.job_status} /></td>}
+                      {dcType === 'outward_customer' ? (
+                        <td>
+                          {row.reference_inward_dc_id ? (
+                            <span className="muted">Inward job: {jobStatusLabel(row.job_status)}</span>
+                          ) : ''}
+                          {' '}
+                          <OutwardStatus value={row.status as DcStatus} />
+                        </td>
+                      ) : (
+                        <td><JobStatus value={row.job_status ?? null} /></td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -233,6 +262,8 @@ export function AllChallans() {
   const [type, setType] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  /** The sort order for the Date column: newest first by default. */
+  const [dateDir, setDateDir] = useState<'asc' | 'desc'>('desc')
 
   useEffect(() => {
     if (!organization) return
@@ -259,6 +290,14 @@ export function AllChallans() {
       (row.party_gstin ?? '').toLowerCase().includes(term))
     : rows
 
+  const sorted = useMemo(() => {
+    const arr = [...filtered]
+    arr.sort((a, b) => dateDir === 'asc'
+      ? a.dc_date.localeCompare(b.dc_date)
+      : b.dc_date.localeCompare(a.dc_date))
+    return arr
+  }, [filtered, dateDir])
+
   return (
     <>
       <PageTitle eyebrow="REGISTER" title="All Delivery Challans" description="Every inward, outward and return challan in one place." />
@@ -278,9 +317,9 @@ export function AllChallans() {
         ) : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>DC number</th><th>Type</th><th>Date</th><th>Party</th><th className="num">Quantity</th><th>DC status</th><th>Job status</th></tr></thead>
+              <thead><tr><th>DC number</th><th>Type</th><SortableTh label="Date" active direction={dateDir} onToggle={() => setDateDir(d => d === 'asc' ? 'desc' : 'asc')} /><th>Party</th><th className="num">Quantity</th><th>DC status</th><th>Job status</th></tr></thead>
               <tbody>
-                {filtered.slice(0, 200).map(row => {
+                {sorted.slice(0, 200).map(row => {
                   return (
                     <tr key={row.id}>
                       <td><Link className="table-primary" to={challanPath(row.id, row.dc_type)}>{row.dc_number}</Link></td>
@@ -288,8 +327,12 @@ export function AllChallans() {
                       <td>{displayDate(row.dc_date)}</td>
                       <td>{row.party_name}</td>
                       <td className="num">{qty(row.total_quantity)}</td>
-                      <td><Status value={row.status} /></td>
-                      <td><JobStatus value={row.job_status} /></td>
+                      <td>
+                        {row.dc_type === 'outward_customer'
+                          ? <OutwardStatus value={row.status as DcStatus} />
+                          : <Status value={row.status} />}
+                      </td>
+                      <td><JobStatus value={row.job_status ?? null} /></td>
                     </tr>
                   )
                 })}

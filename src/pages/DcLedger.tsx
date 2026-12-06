@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Download } from 'lucide-react'
-import { Button, Card, EmptyState, Field, Loading, PageTitle, SelectField } from '../components/ui'
+import { Button, Card, DateField, EmptyState, Field, Loading, PageTitle, SelectField } from '../components/ui'
 import { useAuth } from '../lib/auth'
 import { dcApi, searchParties } from '../lib/dc-api'
 import { describeError } from '../lib/format'
@@ -162,8 +162,8 @@ export function DcLedger() {
             {customers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
           </SelectField>
           <Field label="Part number" value={part} onChange={e => setPart(e.target.value)} placeholder="All parts" />
-          <Field label="From" type="date" value={from} onChange={e => setFrom(e.target.value)} />
-          <Field label="To" type="date" value={to} onChange={e => setTo(e.target.value)} />
+          <DateField label="From" value={from} onChange={setFrom} />
+          <DateField label="To" value={to} onChange={setTo} />
         </div>
       </Card>
 

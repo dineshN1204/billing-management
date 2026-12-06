@@ -20,6 +20,22 @@ export type Organization = {
   phone: string | null
   email: string | null
   state_code: string | null
+  /**
+   * How many days after a bill is billed the customer has to pay (default 45).
+   * The bill list, the outstanding report and the dashboard use this to decide
+   * whether a bill has crossed its payment deadline.
+   */
+  payment_term_days: number
+  /** Bank name printed bottom-left on every invoice. */
+  bank_name: string | null
+  /** Account number printed bottom-left on every invoice. */
+  bank_account_number: string | null
+  /** A/c Name printed bottom-left on every invoice. */
+  bank_account_name: string | null
+  /** IFSC / branch code printed bottom-left on every invoice. */
+  bank_ifsc: string | null
+  /** Branch name printed bottom-left on every invoice. */
+  bank_branch: string | null
 }
 
 const ROLES: Role[] = ['admin', 'staff', 'viewer']
@@ -45,6 +61,12 @@ type MembershipRow = {
     phone?: unknown
     email?: unknown
     state_code?: unknown
+    payment_term_days?: unknown
+    bank_name?: unknown
+    bank_account_number?: unknown
+    bank_account_name?: unknown
+    bank_ifsc?: unknown
+    bank_branch?: unknown
   } | null
 }
 
@@ -72,6 +94,7 @@ export function resolveMembership(data: unknown, error: unknown): MembershipLook
   const role = ROLES.includes(data.role as Role) ? (data.role as Role) : 'viewer'
   const linked = data.organizations?.name
   const name = typeof linked === 'string' && linked !== '' ? linked : 'Organization'
+  const termDays = data.organizations?.payment_term_days
   return {
     kind: 'member',
     organization: {
@@ -83,6 +106,12 @@ export function resolveMembership(data: unknown, error: unknown): MembershipLook
       phone: companyText(data.organizations?.phone),
       email: companyText(data.organizations?.email),
       state_code: companyText(data.organizations?.state_code),
+      payment_term_days: typeof termDays === 'number' && Number.isFinite(termDays) && termDays >= 1 ? Math.round(termDays) : 45,
+      bank_name: typeof data.organizations?.bank_name === 'string' ? data.organizations.bank_name.trim() : null,
+      bank_account_number: typeof data.organizations?.bank_account_number === 'string' ? data.organizations.bank_account_number.trim() : null,
+      bank_account_name: typeof data.organizations?.bank_account_name === 'string' ? data.organizations.bank_account_name.trim() : null,
+      bank_ifsc: typeof data.organizations?.bank_ifsc === 'string' ? data.organizations.bank_ifsc.trim() : null,
+      bank_branch: typeof data.organizations?.bank_branch === 'string' ? data.organizations.bank_branch.trim() : null,
     },
   }
 }

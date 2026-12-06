@@ -10,6 +10,12 @@ const noCompany = {
   phone: null,
   email: null,
   state_code: null,
+  payment_term_days: 45,
+  bank_name: null,
+  bank_account_number: null,
+  bank_account_name: null,
+  bank_ifsc: null,
+  bank_branch: null,
 }
 
 describe('membership lookup', () => {
@@ -30,6 +36,11 @@ describe('membership lookup', () => {
         phone: '+91 44 1234 5678',
         email: 'accounts@kallazhagar.in',
         state_code: '33',
+        bank_name: null,
+        bank_account_number: null,
+        bank_account_name: null,
+        bank_ifsc: null,
+        bank_branch: null,
       },
     }, null)).toEqual({
       kind: 'member',
@@ -42,6 +53,12 @@ describe('membership lookup', () => {
         phone: '+91 44 1234 5678',
         email: 'accounts@kallazhagar.in',
         state_code: '33',
+        payment_term_days: 45,
+        bank_name: null,
+        bank_account_number: null,
+        bank_account_name: null,
+        bank_ifsc: null,
+        bank_branch: null,
       },
     })
   })
@@ -75,5 +92,15 @@ describe('membership lookup', () => {
       kind: 'member',
       organization: { id: 'org-9', role: 'viewer', name: 'Organization', ...noCompany },
     })
+  })
+  it('distinguishes null data with no error as genuinely new user', () => {
+    // This is the key case: data: null, error: null means "no membership row found"
+    // Not "query failed silently" — that case must carry an error.
+    expect(resolveMembership(null, null)).toEqual({ kind: 'none' })
+  })
+  it('preserves error from transient failure so retry can act on it', () => {
+    // A transient network error must be kept so the caller can retry
+    expect(resolveMembership(null, new Error('Failed to fetch'))).toEqual({ kind: 'failed', message: 'Failed to fetch' })
+    expect(resolveMembership(null, new Error('PGRST202: function not found in schema cache'))).toEqual({ kind: 'failed', message: 'PGRST202: function not found in schema cache' })
   })
 })

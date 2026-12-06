@@ -12,12 +12,12 @@ export type SessionUser = { id: string; email?: string | null }
  *
  * The SDK caches the session in memory and schedules no refresh of its own, so a
  * tab left alone keeps presenting the same bearer token until the server stops
- * accepting it. Ten minutes sits comfortably inside the lifetime of the token
- * the server issues, and the alternative - discovering the expiry through a
+ * accepting it. Four hours sits comfortably inside the lifetime of the 24-hour
+ * token the server issues, and the alternative - discovering the expiry through a
  * failed query - is what left both dashboards showing an error until the page
  * was reloaded by hand.
  */
-const SESSION_REFRESH_MS = 10 * 60 * 1000
+const SESSION_REFRESH_MS = 240 * 60 * 1000
 
 /**
  * `loadError` is what keeps a failed lookup honest: `organization` is null both
@@ -49,15 +49,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const latest = useRef<AuthSnapshot>({ user: null, organization: null, loadError: null })
 
   /**
-   * One automatic retry, because the usual causes are a token that is a moment past
-   * its expiry and a single dropped request, and both clear on a second attempt.
+   * Two automatic retries, because the usual causes are a token that is a moment past
+   * its expiry, a single dropped request, or a cold Neon compute / stale schema cache
+   * (PGRST202). Each delay doubles so the compute has time to warm up.
    */
   async function readMembership(userId: string): Promise<MembershipLookup> {
     let failure: unknown = null
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 400))
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 400 * Math.pow(2, attempt - 1)))
       try {
-        const result = await db.from('memberships').select('organization_id,role,organizations(name,gstin,address,phone,email,state_code)').eq('user_id', userId).limit(1).maybeSingle()
+        const result = await db.from('memberships').select('organization_id,role,organizations(name,gstin,address,phone,email,state_code,payment_term_days,bank_name,bank_account_number,bank_account_name,bank_ifsc,bank_branch)').eq('user_id', userId).limit(1).maybeSingle()
         return resolveMembership(result.data, result.error)
       } catch (cause) {
         failure = cause
@@ -77,7 +78,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setLoading(false)
     }
     try {
-      const session = await db.auth.getSession()
+      const session = await db.auth.getSession({ forceFetch: true })
       if (claim !== ticket.current) return latest.current
       const identity = session.error ? null : session.data?.session?.user
       if (!identity) {

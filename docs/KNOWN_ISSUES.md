@@ -134,7 +134,11 @@ the only change is that "waiting" now ends by itself.
 `/reports/outstanding` is a flat paginated list. It now shows a total for the
 page in view, labelled "in view" because the list is paginated.
 
-Missing: ageing buckets (0–30, 31–60, 61–90, 90+ days), a per-customer
+Since migrations 0060/0064 it has an Overdue view (`?overdue=1`) that lists
+bills whose payment deadline — per-customer or the organization default — has
+passed, with the deadline and days overdue.
+
+Still missing: ageing buckets (0–30, 31–60, 61–90, 90+ days), a per-customer
 roll-up, and a customer statement. These are all derivable from existing data
 and need no schema change.
 
@@ -910,8 +914,12 @@ and recreates each with the identical `is_org_member` guard `0054` proved. With
 ## 27. The bill number is the challan's serial, and four things are still open (added 2026-10-21)
 
 Migration `0039` made the bill number carry the serial of the challan it pays
-for: the outward `KI/OUT-C/2026-27/0020` is billed `2026-27/0020`, and a
-serial in a financial year means one job. Four things are not finished.
+for: the outward `KI/OUT/26-27/0020` is billed with the same serial, and a
+serial in a financial year means one job. Migration `0061` wrapped that serial
+in a configurable prefix, segment and padding — default `KI/BILL/26-27/0020` —
+with the Bill settings page to change them. Migration `0065` shortened the
+financial year from `2026-27` to `26-27` and renamed the default segments to
+`BILL` (bills) and `OUT` (outward customer). Four things are not finished.
 
 > The migration was written as `0037_bill_number_series.sql` and renumbered to
 > `0039` the same day, because two other migrations landed on `0037` and `0038`
@@ -964,7 +972,7 @@ and its challan carry the same number" rule holds only for bills raised
 `0035` made the outward challan that answers an inward one take the same
 serial. The outward's **own** counter is separate, and is only used when an
 outward is raised with no inward to answer. So in one financial year the
-inward `KI/IN/2026-27/0020` and an unrelated outward `KI/OUT-C/2026-27/0020`
+inward `KI/IN/26-27/0020` and an unrelated outward `KI/OUT/26-27/0020`
 can both exist, and they are two different jobs wearing one serial.
 
 `0039` does not create that: it inherits it. A bill raised from that outward
@@ -985,6 +993,23 @@ twice — and it is the price of that rule. The form shows the number it
 *would* use before the save, and the number it is actually saved with is the
 one the database returns, so the gap only appears when a form is abandoned
 between the reservation and the save.
+
+### Two sibling issues were fixed on 2026-11-13
+
+**DC settings save failed with "more than one row returned by a subquery used
+as an expression".** Migration `0064_fix_dc_update_settings_return.sql`
+re-defined `dc_update_settings`. The function ended in a scalar subquery over
+every `dc_settings` row for the organization, but a workspace holds one row per
+document type, so the function returned several rows and Postgres rejected it.
+The RPC now aggregates with `jsonb_agg`, matching the array the client already
+expected. No code change was needed.
+
+**The Bill settings page could not find `public.bill_settings`.** The table
+existed; the PostgREST / Neon Data API schema cache was stale. Migrations are
+applied over a plain `libpq` connection, which never signals PostgREST to
+reload, so the Data API did not see new tables and functions. After applying
+migrations to the app branch, run `select pg_notify('pgrst', 'reload schema')`
+on the same connection (or restart the compute) to refresh the cache.
 
 ---
 
@@ -1230,6 +1255,74 @@ work to account for.
 (131/131 pass, 2026-11-12) and `scripts/validate-migrations.mjs` checks all of
 0055–0058 plus 0059 cleanly.
 
+## 35. Renumbering an inward challan does not rewrite its mirrored outward numbers (accepted trade-off, 2026-11-14, migrations 0067/0068)
+
+A challan's number can now be changed after it is saved (migration 0067). When
+the challan is an **inward** one that already has outward challans answering it,
+those outward challans keep the serial they were saved with — their number is
+not rewritten. Their reference link is by id, so the link survives and the
+challans stay connected; only the printed serials diverge from the inward's new
+number. This was chosen deliberately (the operator wants to be able to correct a
+number at any time). If that divergence is ever unacceptable, the safe option is
+to block renumbering an inward while it has non-deleted outward children; that
+guard is deliberately not implemented today.
+
+Also (migration 0068): editing an already-finalized challan keeps it finalized — a
+"Save draft" never downgrades an issued challan to draft or clears its
+finalization timestamp, and renumbering a finalized challan is allowed.
+
+## 36. Production was thirteen migrations behind the code (fixed 2026-11-16, migrations 0061–0072)
+
+**The gap.** The production branch recorded 56 migrations; the codebase carried
+13 more that were verified on the test branch but never applied to production:
+`0061` (bill numbering settings), `0062`/`0063` (immutable-trigger and bill-peek
+fixes), both `0064` files (per-customer payment terms), `0065` (short financial
+year format), `0066`–`0068` (DC number editing), `0069` (inward line
+descriptions), `0070` (delivery needs machining complete), `0071` (line-level
+billing) and `0072` (unmachined remaining).
+
+This was the production side of the reported symptom that a delivered challan
+could not be delivered or billed again in installments: `0071` (partial billing,
+`qty_billed`, `bill_dc_line_links`) and `0070` (the machining-complete gate on
+`confirm_delivery`) were absent from production, so a second bill against the
+same challan re-billed the whole delivered quantity and delivery could not
+recognise unmachined remainder.
+
+**What happened.** A backup branch `pre-migrate-2026-11-16` was created from
+production first. The chain `0061`–`0072` was then applied to production with
+`scripts/apply-migrations.mjs --target app --allow-production` (13 migrations,
+all `OK`), and the schema markers were re-probed: `dc_items.qty_billed`,
+`bill_dc_line_links`, `dc_billable_lines.available_to_bill` and the 0070 gate
+are all live on production. The whole DB test suite passes on the test branch
+(142/142) against the same migration set.
+
+**Related test-drift fix.** The DB suite's 16f/17l family used the single-line
+`record_machining_result` RPC, which since migrations 0055/0058 refuses to leave
+a multi-line outward DC incomplete. They now record via
+`record_machining_batch` (the only path the frontend uses), preserving what they
+verify — rejection attribution to the correct inward line, and NULL-owner credit
+to the customer ledger.
+
+## 37. Linked bills now consume challan availability (fixed 2026-11-17, migrations 0073/0074)
+
+**The gap.** Before `0073`, "already billed per challan line" was read from the
+`dc_items.qty_billed` column, which only moved when a bill was raised *through*
+`bill_dc_lines`. Bills linked at document level (via `dc_link_bills`) never wrote
+it, so their quantities read as "0 already billed" and the bill form offered the
+full dispatched quantity — even when a linked bill had already billed most of it
+(real case: totals 200/350/400 with linked bills of 50/100/150 → the form allowed
+200/350/400 instead of 150/250/250).
+
+**Now fixed.** `0073` makes the authoritative "already billed" the sum of
+`bill_dc_line_links.qty_billed` (`app_private.dc_line_billed_total`); the column
+is a mirrored cache. `dc_billable_lines` derives `available_to_bill` from it, and
+`bill_dc_lines` rejects any line whose requested quantity exceeds what remains.
+`0074` makes linking at document level also establish line-level billing
+(linked = billed) and removes it on unlink, giving availability back. The 25
+pre-existing links (17 clean, 8 ambiguous) live on the test branch and were
+reconciled there; production has 0 links, so the backfill was a no-op there and
+the migrations are the fix for future links.
+
 ## Manual browser checklist
 
 These need a real browser and, in places, a real device. They are the things
@@ -1258,8 +1351,9 @@ most likely to be wrong and least likely to be caught by the existing tests.
 ### The bill number (added 2026-10-21 — never opened in a browser)
 
 - [ ] Open **New bill**. The bill number field shows a number, and the hint under it says it is the next free one in the financial year.
-- [ ] Pick an outward challan in section 03. The bill number changes to the challan's serial — `2026-27/0020` for `KI/OUT-C/2026-27/0020` — and **the field cannot be typed in**.
-- [ ] Save. Open the bill: the number on the invoice and in the PDF is the serial, with no `KI/` prefix and no `IN` / `OUT-C` segment.
+- [ ] Pick an outward challan in section 03. The bill number changes to the challan's serial — `KI/BILL/26-27/0020` for `KI/OUT/26-27/0020` — and **the field cannot be typed in**.
+- [ ] Save. Open the bill: the number on the invoice and in the PDF is the serial wrapped in the workspace's prefix, segment and padding (`KI/BILL/26-27/0020`).
+- [ ] On **Bill settings** (`/bills/settings`), change the prefix, segment or padding and save. The next bill allocated uses the new shape; the change takes effect for the next document, never for existing bills.
 - [ ] Type `0020` into the search box in the header. The inward challan, the outward challan and the bill all come back.
 - [ ] Type `0020` into the search box on **Bills**. The bill comes back.
 - [ ] Raise a bill with two challans selected. The number carries the lower serial. Search the *other* serial: the bill still comes back.
@@ -1281,17 +1375,32 @@ most likely to be wrong and least likely to be caught by the existing tests.
 
 ### The register's job status (added 2026-10-21 — never opened in a browser)
 
-- [ ] Open **Inward challans**. There is a **Job status** column beside **Status**, and it reads *Job not started*, *Work in process*, *Partly delivered* or *Delivered* — not a wall of *Issued*.
-- [ ] Open one of those challans. The header **Status** still reads *Issued* (it is the receipt), and the **Job progress** card shows the same value the register showed. The two must never disagree.
-- [ ] Filter the inward register by **Status: Issued**. Every row still comes back — the receipt status does not move when the work does.
-- [ ] Confirm the inward register's **Status** filter no longer offers *Dispatched*, *Partially delivered* or *Delivered*. An inward challan can never reach them, and picking one used to return an empty table.
-- [ ] Choose **Job status: Work in process**. Only challans with work under way come back, and the count in the footer matches the rows on the page.
-- [ ] Choose **Job status: Delivered**. Only finished jobs come back.
-- [ ] Raise an outward challan against an inward one that had none, then reload the register. The inward challan moves from *Job not started* to *Work in process*, with nothing saved against the inward challan itself.
-- [ ] Deliver the last of it. The inward challan reads *Delivered*.
-- [ ] Open **Outward challans**. There is no **Job status** column — an outward challan is its own delivery and its **Status** already carries the answer.
-- [ ] Open **All Delivery Challans**. The **Job status** column is there; outward rows read as an em dash.
-- [ ] Export the inward register to CSV. **Job status** is a column, between **Status** and **Party**. Export the outward register: it is not there.
+- [ ] Open **Inward challans**. The **Status** column reads *Work in process* or
+  *Delivered* (the derived job status). There is no separate *Issued* receipt
+  column on the inward register anymore.
+- [ ] Open one of those challans. The header status chip and the **Job progress**
+  card show the same value, and they must never disagree.
+- [ ] The inward **Status** filter offers *All statuses*, *Work in process* and
+  *Delivered*.
+- [ ] Choose **Work in process**. Only challans with work under way come back,
+  and the count in the footer matches the rows on the page.
+- [ ] Choose **Delivered**. Only finished jobs come back.
+- [ ] Raise an outward challan against an inward one that had none, then reload
+  the register. The inward challan stays *Work in process*, with nothing saved
+  against the inward challan itself.
+- [ ] Deliver the last of it. The inward challan reads *Delivered*, and **Create
+  outward DC** on the inward challan is disabled.
+- [ ] Open **Outward challans**. There is no **Job status** column — an outward
+  challan is its own delivery and its **Status** already carries the answer.
+- [ ] Open **All Delivery Challans**. The **Job status** column is there; outward
+  rows read as an em dash.
+- [ ] Export the inward register to CSV. **Status** is the job-status column,
+  placed between **Date** and **Party**. Export the outward register: its
+  **Status** column is the delivery label, and there is no job-status column.
+- [ ] On an outward challan with remaining quantity, **Create outward DC**
+  appears and numbers the continuation with the next shared serial
+  (`0139` → `0140`), never `0139-1` or `0139-2`.
+- [ ] On a fully billed outward challan, **Bill this challan** is disabled.
 
 ### The amount received against a bill (added 2026-10-21 — never opened in a browser)
 
@@ -1345,7 +1454,7 @@ most likely to be wrong and least likely to be caught by the existing tests.
 - [ ] Record a receipt with **inspection unchecked**. Confirm the line is accepted and nothing is awaiting inspection.
 - [ ] Type the full received quantity into **Accepted**. Confirm rejected, rework and pending all drop to zero.
 - [ ] Confirm "Record receipt" is disabled on a challan that has already been inspected.
-- [ ] Dispatch an outward challan in full. Confirm the header reads **Dispatched** and the badge reads "Awaiting customer delivery".
+- [ ] Dispatch an outward challan in full. Confirm the header reads **Partially Delivered** until delivery is confirmed.
 - [ ] Confirm delivery for **part** of a line. Confirm the status reads **partially delivered**, the badge shows the outstanding quantity, and the challan stays on the pending-delivery report with the right outstanding figure.
 - [ ] Confirm the rest. Confirm the status reads **Delivered**, the badge reads "Fully delivered", and the challan has left the pending-delivery report.
 - [ ] Check the **printed challan** and the **PDF** show a DELIVERY block with the POD reference, receiver and timestamp.

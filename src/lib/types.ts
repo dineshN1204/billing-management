@@ -20,6 +20,11 @@ export type Customer = {
   verification_status: 'unverified' | 'needs_review' | 'verified' | 'rejected'
   /** Delivery Challan module: this table also holds suppliers and vendors. */
   party_type: PartyType
+  /**
+   * How many days this customer has to pay after a bill is billed. `null`
+   * means the organization default (organizations.payment_term_days) applies.
+   */
+  payment_term_days: number | null
   created_at: string
   deleted_at: string | null
 }

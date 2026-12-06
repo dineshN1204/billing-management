@@ -34,11 +34,17 @@ describe('knowing a number of ours', () => {
     expect(isSeriesNumber('2026-27/0020-2')).toBe(true)
   })
 
-  it('does not accept a number with a prefix and a segment', () => {
-    // This is how a bill was numbered before 0037. It names no series, so
-    // the rule that a bill carries its challan's serial does not apply to it
-    // and an existing bill keeps its number.
-    expect(isSeriesNumber('KI/2026-27/0031')).toBe(false)
+  it('accepts a number with the workspace\'s prefix and segment', () => {
+    // The configured bill shape is prefix/segment/financial-year/serial. It
+    // holds a serial and competes in the serial space like any other.
+    expect(isSeriesNumber('KI/INV/2026-27/0020')).toBe(true)
+    expect(isSeriesNumber('KI/INV/2026-27/0020-2')).toBe(true)
+  })
+
+  it('accepts a number with a prefix, a financial year and a serial', () => {
+    // This is how a bill was numbered before 0037. It holds a serial in a
+    // financial year, so it is one of ours and competes for the serial.
+    expect(isSeriesNumber('KI/2026-27/0031')).toBe(true)
   })
 
   it('does not accept a number from outside', () => {
@@ -61,6 +67,13 @@ describe('the number a challan makes', () => {
     // A challan received in March and billed in April: the number and the
     // financial year printed beside it on the invoice must not disagree.
     expect(billNumberForChallan('KI/IN/2025-26/0005', '2026-27')).toBe('2026-27/0005')
+  })
+
+  it('wraps the serial in the workspace\'s settings when they are given', () => {
+    expect(billNumberForChallan('KI/IN/2026-27/0001', '2026-27', { prefix: 'KI', segment: 'INV' }))
+      .toBe('KI/INV/2026-27/0001')
+    expect(billNumberForChallan('KI/OUT-C/2026-27/0020-2', '2026-27', { prefix: 'KI', segment: 'INV' }))
+      .toBe('KI/INV/2026-27/0020-2')
   })
 
   it('makes no number out of a challan that holds no serial', () => {
@@ -95,5 +108,37 @@ describe('the challan a bill number names', () => {
   it('has nothing to pick when no challan holds a serial', () => {
     expect(pickNumberedChallan([challan('EXT-9')])).toBeNull()
     expect(pickNumberedChallan([])).toBeNull()
+  })
+})
+
+describe('the short financial-year form', () => {
+  it('reads a serial from a short-form challan number', () => {
+    expect(numberSerial('KI/IN/26-27/0001')).toBe('0001')
+    expect(numberSerial('KI/OUT/26-27/0020')).toBe('0020')
+  })
+
+  it('reads a serial from a short-form series number', () => {
+    expect(numberSerial('26-27/0020')).toBe('0020')
+  })
+
+  it('recognises short-form numbers as ours', () => {
+    expect(isSeriesNumber('26-27/0020')).toBe(true)
+    expect(isSeriesNumber('KI/BILL/26-27/0020')).toBe(true)
+  })
+
+  it('composes a short-form bill number from a challan and settings', () => {
+    expect(billNumberForChallan('KI/IN/26-27/0001', '26-27', { prefix: 'KI', segment: 'BILL' }))
+      .toBe('KI/BILL/26-27/0001')
+    expect(billNumberForChallan('KI/OUT/26-27/0020-2', '26-27', { prefix: 'KI', segment: 'BILL' }))
+      .toBe('KI/BILL/26-27/0020-2')
+  })
+
+  it('takes the short financial year from the bill, not the challan', () => {
+    expect(billNumberForChallan('KI/IN/2025-26/0005', '26-27')).toBe('26-27/0005')
+  })
+
+  it('still reads the legacy long form', () => {
+    expect(numberSerial('KI/INV/2026-27/0001')).toBe('0001')
+    expect(isSeriesNumber('KI/INV/2026-27/0020')).toBe(true)
   })
 })

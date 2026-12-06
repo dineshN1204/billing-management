@@ -92,6 +92,12 @@ customer taking delivery, recorded per line with a proof-of-delivery reference,
 a receiver name and a timestamp. Part-deliveries are supported: the challan
 closes only once every dispatched quantity has been acknowledged.
 
+A simple outward DC — finished stock with no machining behind it (no inward
+challan linked) — can skip "record machining result" and "dispatch": once
+finalized, confirm delivery is its goods-out step and closes the challan
+straight to `delivered`. Job-work DCs (linked to an inward challan) still
+machine, dispatch, then confirm delivery.
+
 **Outward self** (material to a vendor) was removed in migration `0024`, along
 with `issue_material` and `record_vendor_return`. The ledger still reports
 `issued_for_processing`, `returned_from_processing` and `still_at_vendor`, which
@@ -111,8 +117,9 @@ challan; and the invoice names both.
 - The inward challan carries the customer's own challan numbers, on its lines —
   one inward can carry several of theirs (`500` and `503`).
 - The outward challan that answers it takes **the same serial**: inward
-  `KI/IN/2026-27/0012` is answered by outward `KI/OUT-C/2026-27/0012`. A second
-  outward for the same inward is `0012-2`.
+  `KI/IN/2026-27/0012` is answered by outward `KI/OUT-C/2026-27/0012`. A
+  continuation outward for the same inward takes the next number in the shared
+  sequence instead of a `0012-2` suffix.
 - The inward challan says **Work in process** from the moment the outward is
   raised, and **Delivered** when the customer has acknowledged everything. The
   receipt status keeps its own meaning: `delivered` on an inward challan means

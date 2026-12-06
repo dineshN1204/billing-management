@@ -87,6 +87,7 @@ const machiningResult = (overrides: Partial<DcMachiningResult> = {}): DcMachinin
   input_quantity: 1000, input_unit: 'NOS', accepted_output_quantity: 960, output_unit: 'NOS',
   machining_rejection_quantity: 20, rework_quantity: 10, scrap_quantity: 5, process_loss_quantity: 5,
   remaining_quantity: 0,
+  created_at: '2026-10-05T09:00:00Z',
   unit_conversion: false, loss_reason: 'Handling', rejection_reason: 'Bore out of tolerance',
   inspection_report: 'IR-2', operator_name: 'Ravi', inspector_name: 'Sabari', corrective_action: null,
   remarks: null,
@@ -115,6 +116,24 @@ describe('Delivery Challan PDF, rendered by the real pdfmake', () => {
     }
   })
 
+  it('prints an outward line as declared quantity plus rejected qty and reason', async () => {
+    const outward = bundle({
+      document: dcDocument({ dc_type: 'outward_customer', dc_number: 'KI/OUT/2026-27/0001' }),
+      items: [dcItem({
+        inspection_required: false,
+        declared_qty: 100,
+        rejected_qty: 5,
+        rejection_reason: 'Surface Finish Failure',
+      })],
+    })
+    const drawn = await flat(buildDcDefinition(outward, COMPANY))
+    expect(drawn, 'the rejected heading is missing').toContain(squash('REJ QTY'))
+    expect(drawn, 'the rejected reason heading is missing').toContain(squash('REJ REASON'))
+    expect(drawn, 'the declared quantity was not printed').toContain('100')
+    expect(drawn, 'the rejected quantity was not printed').toContain('5')
+    expect(drawn, 'the rejection reason was not printed').toContain('SurfaceFinishFailure')
+  })
+
   it('prints the signature on the last page only', () => {
     const def = buildDcDefinition(bundle(), COMPANY)
     expect(typeof def.footer, 'a challan now carries a footer for the signature').toBe('function')
@@ -124,7 +143,7 @@ describe('Delivery Challan PDF, rendered by the real pdfmake', () => {
     expect(footer(2, 3)).toBe('')
     // The final page carries the signatures and the disclaimer together.
     const last = JSON.stringify(footer(3, 3))
-    expect(last, 'signature block is missing from the footer').toContain('Prepared by')
+    expect(last, 'signature block is missing from the footer').toContain('PREPARED BY')
     expect(last, 'disclaimer is missing from the footer').toContain('material movement record')
   })
 
@@ -406,7 +425,7 @@ describe('Only what has been recorded reaches the paper', () => {
     expect(drawn, 'the purchase order was dropped').toContain('PO-7781')
     expect(drawn, 'the transporter was dropped').toContain('KallazhagarTransport')
     expect(drawn, 'the e-way bill was dropped').toContain('EWB-5512')
-    expect(drawn, 'the transport label was dropped along with its value').toContain(squash('E-way bill'))
+    expect(drawn, 'the transport label was dropped along with its value').toContain(squash('E-WAY BILL'))
   })
 
   it('prints no field from the four that were removed', async () => {
@@ -428,7 +447,7 @@ describe('Only what has been recorded reaches the paper', () => {
     }
     // The customer's own number is still on the paper, under the label that
     // replaced the two it used to share.
-    expect(drawn, 'the customer DC label is missing').toContain(squash('Customer DC no.'))
+    expect(drawn, 'the customer DC label is missing').toContain(squash('CUSTOMER DC NO.'))
     expect(drawn, 'the customer DC number is missing').toContain('CUST-4411')
   })
 
@@ -444,7 +463,7 @@ describe('Only what has been recorded reaches the paper', () => {
       }),
       COMPANY,
     ))
-    expect(drawn, 'the customer DC label is missing').toContain(squash('Customer DC no.'))
+    expect(drawn, 'the customer DC label is missing').toContain(squash('CUSTOMER DC NO.'))
     expect(drawn, 'the old header number was lost').toContain('EXT-9001')
   })
 
@@ -462,7 +481,7 @@ describe('Only what has been recorded reaches the paper', () => {
       COMPANY,
     ))
     expect(drawn, 'the outward challan does not say which customer DCs it answers')
-      .toContain(squash('Against customer DC'))
+      .toContain(squash('AGAINST CUSTOMER DC'))
     expect(drawn).toContain('CUST-4411')
     expect(drawn).toContain('CUST-4412')
   })
@@ -477,18 +496,20 @@ describe('Table values sit directly under their own heading', () => {
   })
 
   it('draws the receipt quantities the document carries, with their values', async () => {
-    // The party signing the document sees what arrived and what was accepted:
-    // declared, received, accepted and rejected, against the unit on the row.
-    // Shortage and the inspection state stay off the paper - they remain on
-    // the screen and in the receipt summary below the item table.
+    // The party signing the document sees what was declared and what arrived.
+    // Shortage and excess are independent columns: each appears only when at
+    // least one line actually carries that variance. Here 1000 was declared
+    // and 990 arrived, so shortage is shown but excess is not.
     const table = await itemTable()
     const headings = table.header.map(run => squash(run.text))
-    for (const label of ['Declared', 'Received', 'Accepted', 'Rejected', 'Unit']) {
-      expect(headings, `${label} heading was not drawn`).toContain(label)
-    }
-    expect(headings, 'a Shortage heading was drawn').not.toContain('Shortage')
+    expect(headings, 'DECLARED heading was not drawn').toContain('DECLARED')
+    expect(headings, 'RECEIVED heading was not drawn').toContain('RECEIVED')
+    expect(headings, 'SHORTAGE heading was not drawn').toContain('SHORTAGE')
+    expect(headings, 'no line has excess, so EXCESS was drawn').not.toContain('EXCESS')
+    expect(headings, 'a receipt-only heading was drawn').not.toContain('ACCEPTED')
+    expect(headings, 'a receipt-only heading was drawn').not.toContain('REJECTED')
     const values = table.values.map(run => squash(run.text))
-    for (const value of ['1000', '990', '960', '20', 'NOS']) {
+    for (const value of ['1000', '990', '10', 'NOS']) {
       expect(values, `${value} was not drawn in the item row`).toContain(value)
     }
   })
@@ -500,14 +521,51 @@ describe('Table values sit directly under their own heading', () => {
     const header = runs.find(run => squash(run.text) === '#')
     expect(header, 'no item table header row was drawn').toBeDefined()
     const headings = row(runs, header!.baseline).map(run => squash(run.text))
-    expect(headings, 'no Quantity heading was drawn').toContain('Quantity')
+    expect(headings, 'no QTY heading was drawn').toContain('QTY')
     expect(headings, 'a receipt-only heading was drawn').not.toContain('Shortage')
-    expect(headings, 'a receipt-only heading was drawn').not.toContain('Declared')
+    expect(headings, 'an outward challan draws DECLARED').toContain('DECLARED')
+  })
+
+  it('shows only EXCESS when a line is over-received and none is short', async () => {
+    const drawn = await flat(buildDcDefinition(
+      bundle({
+        items: [dcItem({ declared_qty: 90, received_qty: 100, shortage_qty: 0, excess_qty: 10 })],
+      }),
+      COMPANY,
+    ))
+    expect(drawn, 'EXCESS heading was not drawn for an over-received line').toContain(squash('EXCESS'))
+    expect(drawn, 'no line is short, so SHORTAGE heading was drawn').not.toContain(squash('SHORTAGE'))
+    expect(drawn, 'the excess figure was not drawn').toContain('10')
+  })
+
+  it('shows both SHORTAGE and EXCESS when lines carry each variance', async () => {
+    const drawn = await flat(buildDcDefinition(
+      bundle({
+        items: [
+          dcItem({ id: 'i-1', line_no: 1, declared_qty: 100, received_qty: 90, shortage_qty: 10, excess_qty: 0 }),
+          dcItem({ id: 'i-2', line_no: 2, declared_qty: 90, received_qty: 100, shortage_qty: 0, excess_qty: 10 }),
+        ],
+      }),
+      COMPANY,
+    ))
+    expect(drawn, 'SHORTAGE heading was not drawn').toContain(squash('SHORTAGE'))
+    expect(drawn, 'EXCESS heading was not drawn').toContain(squash('EXCESS'))
+  })
+
+  it('shows neither SHORTAGE nor EXCESS when every line matches what was declared', async () => {
+    const drawn = await flat(buildDcDefinition(
+      bundle({
+        items: [dcItem({ declared_qty: 100, received_qty: 100, shortage_qty: 0, excess_qty: 0 })],
+      }),
+      COMPANY,
+    ))
+    expect(drawn, 'no line differs, so SHORTAGE heading was drawn').not.toContain(squash('SHORTAGE'))
+    expect(drawn, 'no line differs, so EXCESS heading was drawn').not.toContain(squash('EXCESS'))
   })
 
   it('centres the received quantity under its own heading', async () => {
     const table = await itemTable()
-    const heading = centreOfLabel(table.header, 'Received')
+    const heading = centreOfLabel(table.header, 'RECEIVED')
     expect(heading, 'no Received heading was drawn').not.toBeNull()
     const value = table.values.find(run => squash(run.text) === '990')
     expect(value, 'no received quantity was drawn').not.toBeNull()
@@ -536,7 +594,7 @@ describe('Table values sit directly under their own heading', () => {
       return spans
     }
 
-    const spans = labelSpans('Prepared by')
+    const spans = labelSpans('PREPARED BY')
     expect(spans.length, 'Prepared by must appear exactly once').toBe(1)
     const labelBaseline = runs[spans[0]![1]]!.baseline
 
@@ -551,7 +609,7 @@ describe('Table values sit directly under their own heading', () => {
 
   it('centres the part number under its own heading', async () => {
     const table = await itemTable()
-    const heading = centreOfLabel(table.header, 'Part number')
+    const heading = centreOfLabel(table.header, 'PART NO.')
     expect(heading, 'no Part number heading was drawn').not.toBeNull()
     const value = table.values.find(run => squash(run.text) === 'KI-101')
     expect(value, 'no part number was drawn').not.toBeNull()
@@ -574,22 +632,6 @@ describe('Table values sit directly under their own heading', () => {
       run.baseline !== firstValueRow
       && run.baseline > header!.baseline && run.baseline < firstValueRow! + 1)
     expect(strays.map(run => run.text), 'values sit on a different baseline to the rest of the row').toEqual([])
-  })
-
-  it('draws every inspection quantity on one baseline', async () => {
-    const runs = await draw(buildDcDefinition(bundle(), COMPANY))
-    const heading = runs.find(run => run.text.startsWith('Pending'))
-    expect(heading, 'no inspection summary was drawn').toBeDefined()
-    const baselines = [...new Set(runs.map(run => run.baseline))].filter(baseline => baseline > heading!.baseline)
-    const rowBaseline = baselines.find(baseline => row(runs, baseline).some(run => squash(run.text) === 'KI-101'))
-    expect(rowBaseline, 'no inspection value row was drawn').toBeDefined()
-
-    const quantities = ['990', '960', '20']
-    const drawn = quantities.map(value => runs.find(run => squash(run.text) === value && run.baseline === rowBaseline))
-    expect(drawn.filter(Boolean).length, 'not every inspection quantity was drawn').toBe(3)
-    const strays = runs.filter(run =>
-      run.baseline !== rowBaseline && run.baseline > heading!.baseline && run.baseline < rowBaseline! + 1)
-    expect(strays.map(run => run.text), 'inspection quantities sit on a different baseline').toEqual([])
   })
 })
 /**
@@ -675,7 +717,7 @@ describe('Machining and processing results on the customer outward challan', () 
     // strays - that is where the inspection baseline test starts too.
     const runs = await draw(buildDcDefinition(outward(), COMPANY))
     expect(heading(runs), 'no machining results heading was drawn').toBeDefined()
-    const lastColumn = runs.find(run => squash(run.text) === 'Loss')
+    const lastColumn = runs.find(run => squash(run.text) === 'LOSS')
     expect(lastColumn, 'the machining column headings were not drawn').toBeDefined()
     const drawn = resultRow(runs)
     expect(drawn, 'no machining value row was drawn').not.toBeNull()
@@ -731,6 +773,6 @@ describe('Machining and processing results on the customer outward challan', () 
     const drawn = runs.map(run => squash(run.text))
     expect(drawn, 'the first result was not drawn').toContain('KI-201')
     expect(drawn, 'the second result was not drawn').toContain('KI-202')
-    expect(drawn.filter(text => text === 'MACHINING').length, 'the heading was drawn more than once').toBe(1)
+    expect(drawn.filter(text => text === 'MACHINING').length, 'the heading was drawn for both sections').toBe(2)
   })
 })

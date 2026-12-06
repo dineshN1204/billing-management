@@ -91,6 +91,11 @@ describe('financial year', () => {
     expect(parseFinancialYear('2026 / 27')).toEqual({ start: 2026, end: 2027 })
   })
 
+  it('reads the short form', () => {
+    expect(parseFinancialYear('26-27')).toEqual({ start: 2026, end: 2027 })
+    expect(parseFinancialYear('26 / 27')).toEqual({ start: 2026, end: 2027 })
+  })
+
   it('reads the four-digit form', () => {
     expect(parseFinancialYear('2026-2027')).toEqual({ start: 2026, end: 2027 })
   })

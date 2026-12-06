@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowUpRight, Plus, Truck } from 'lucide-react'
-import { Button, Card, EmptyState, Loading, PageTitle, Status } from '../components/ui'
+import { Button, Card, EmptyState, Loading, PageTitle, Status, OutwardStatus } from '../components/ui'
 import { useAuth } from '../lib/auth'
 import { dcApi } from '../lib/dc-api'
-import type { DcSummary } from '../lib/dc-types'
+import type { DcStatus, DcSummary } from '../lib/dc-types'
 import { qty } from '../lib/dc-quantities'
 import { challanPath } from '../lib/navigation'
 import { describeError, displayDate } from '../lib/format'
@@ -15,8 +15,6 @@ import type { DcListRow } from '../lib/dc-api'
  * start of a shift: what came in, what is waiting to be inspected, what is still
  * sitting at a vendor, and what has been rejected but not yet returned.
  */
-type Row = Record<string, string | number | null>
-
 /** Keeps the reason a read failed, so the banner can say which one it was. */
 function describe(cause: unknown): string {
   return describeError(cause, 'Dashboard data is unavailable.')
@@ -25,7 +23,6 @@ function describe(cause: unknown): string {
 export function DcDashboard() {
   const { organization } = useAuth()
   const [summary, setSummary] = useState<DcSummary | null>(null)
-  const [pending, setPending] = useState<Row[]>([])
   const [recent, setRecent] = useState<DcListRow[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -37,19 +34,16 @@ export function DcDashboard() {
     setLoading(true)
     void (async () => {
       // Settled rather than all, and one report per box rather than one report
-      // for the page: the three reads below are independent, and a single one of
-      // them failing used to throw the others away and blank the dashboard.
-      const [summaryPart, pendingPart, recentPart] = await Promise.allSettled([
+      // for the page: the two reads below are independent, and a single one of
+      // them failing used to throw the other away and blank the dashboard.
+      const [summaryPart, recentPart] = await Promise.allSettled([
         dcApi.dashboard(organization.id),
-        dcApi.pendingInspection(organization.id),
         dcApi.register(organization.id),
       ])
       if (!active) return
       const failures: string[] = []
       if (summaryPart.status === 'fulfilled') setSummary(summaryPart.value)
       else failures.push(describe(summaryPart.reason))
-      if (pendingPart.status === 'fulfilled') setPending(pendingPart.value as Row[])
-      else failures.push(describe(pendingPart.reason))
 
       if (recentPart.status === 'fulfilled') setRecent(recentPart.value.slice(0, 8))
       else failures.push(describe(recentPart.reason))
@@ -89,59 +83,16 @@ export function DcDashboard() {
           <Link to="/dc/inward">Open register <ArrowUpRight size={14} /></Link>
         </Card>
         <Card className="stat">
-          <span>Pending inspection</span>
-          <strong>{qty(summary?.pending_inspection_quantity ?? 0)}</strong>
-          <small>{summary?.pending_inspection_lines ?? 0} line(s) awaiting inspection</small>
-          <Link to="/dc/inspection">Inspect now <ArrowUpRight size={14} /></Link>
-        </Card>
-        <Card className="stat">
-          <span>Open material rejections</span>
-          <strong>{summary?.open_material_rejections ?? 0}</strong>
-          <small>{qty(summary?.pending_return_quantity ?? 0)} still to be returned</small>
-          <Link to="/dc/rejections">Review <ArrowUpRight size={14} /></Link>
-        </Card>
-
-        <Card className="stat">
           <span>Customer deliveries open</span>
           <strong>{summary?.outward_customer_open ?? 0}</strong>
           <Link to="/dc/outward">Open register <ArrowUpRight size={14} /></Link>
         </Card>
         <Card className="stat">
-          <span>Machining rejection (month)</span>
-          <strong>{qty(summary?.machining_rejections_this_month ?? 0)}</strong>
+          <span>Rejection Report</span>
+          <strong>{qty(summary?.rejections_this_month ?? 0)}</strong>
           <small>{summary?.machining_results_recorded ?? 0} result(s) recorded to date</small>
           <Link to="/dc/reports">Reports <ArrowUpRight size={14} /></Link>
         </Card>
-      </div>
-
-      <div className="top-gap">
-        <Card>
-          <div className="section-header">
-            <h2>Waiting for inspection</h2>
-            <Link className="text-link" to="/dc/inspection">See all →</Link>
-          </div>
-          {pending.length === 0 ? (
-            <EmptyState title="Nothing pending" description="Every received line has been inspected." />
-          ) : (
-            <div className="table-scroll">
-              <table>
-                <thead><tr><th>DC</th><th>Part</th><th className="num">Received</th><th className="num">Pending</th></tr></thead>
-                <tbody>
-                  {pending.slice(0, 8).map(row => (
-                    <tr key={String(row.dc_id) + String(row.part_number)}>
-                      <td><Link className="table-primary" to={`/dc/inward/${row.dc_id}`}>{row.dc_number}</Link></td>
-                      <td>{row.part_number}</td>
-                      <td className="num">{qty(Number(row.received_qty))}</td>
-                      <td className="num">{qty(Number(row.pending_inspection_qty))}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Card>
-
-
       </div>
 
       <div className="section-header top-gap">
@@ -173,7 +124,11 @@ export function DcDashboard() {
                     <td>{displayDate(row.dc_date)}</td>
                     <td>{row.party_name}</td>
                     <td className="num">{qty(row.total_quantity)}</td>
-                    <td><Status value={row.status} /></td>
+                    <td>
+                      {row.dc_type === 'outward_customer'
+                        ? <OutwardStatus value={row.status as DcStatus} />
+                        : <Status value={row.status} />}
+                    </td>
                   </tr>
                 ))}
               </tbody>

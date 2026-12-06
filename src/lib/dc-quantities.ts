@@ -140,21 +140,15 @@ export function inspectionStatus(
  * not recorded the receipt yet must not be told the challan is finished, which is
  * what treating "nothing pending" as "done" would say.
  */
-export type InwardCompletion = 'not_received' | 'awaiting_inspection' | 'complete'
+export type InwardCompletion = 'not_received' | 'incomplete' | 'complete'
 
-export function inwardCompletion(lines: Array<{
-  received_qty: number
-  inspection_required: boolean
-  pending_inspection_qty: number
-}>): InwardCompletion {
+export function inwardCompletion(lines: Array<{ received_qty: number }>): InwardCompletion {
   if (lines.length === 0) return 'not_received'
   // A challan whose lines have all been received at zero has no receipt on it.
   // `received_qty > 0` rather than a null test, because a line nobody has
   // received is stored as 0, not null.
   if (!lines.some(line => (line.received_qty ?? 0) > 0)) return 'not_received'
-  return lines.some(line => line.inspection_required && (line.pending_inspection_qty ?? 0) > 0)
-    ? 'awaiting_inspection'
-    : 'complete'
+  return lines.every(line => (line.received_qty ?? 0) > 0) ? 'complete' : 'incomplete'
 }
 
 /**
@@ -509,6 +503,22 @@ export function firstLineWithoutQuantity(lines: { declared_qty: string }[]): num
 }
 
 /**
+ * What a bill line should be prefilled with when a challan is added to a bill.
+ *
+ * The customer may have taken delivery of more than is still available to bill
+ * (when part of the challan was already billed in an earlier bill). The form
+ * then prefills only what is left, so a second bill from the same challan does
+ * not re-bill the already-billed quantity - the operator types over it only if
+ * they really mean to bill less. The database (`bill_dc_lines`) enforces the
+ * same ceiling and is the authority; this only sets the initial quantity.
+ */
+export function dcLineBillQuantity(delivered: number, availableToBill: number | undefined): number {
+  const deliveredQty = Math.max(0, delivered)
+  if (availableToBill === undefined || !Number.isFinite(availableToBill)) return deliveredQty
+  return toQty(Math.min(deliveredQty, Math.max(0, availableToBill)))
+}
+
+/**
  * One line of a delivery being confirmed: what was dispatched, what has already
  * been acknowledged, and what the operator is typing now.
  */
@@ -676,6 +686,11 @@ export type MachiningMergeRow = {
 export function mergeMachiningRows(
   results: DcMachiningResult[],
   lineNoOf?: (itemId: string | null) => number | null | undefined,
+  /** The outward line item's declared quantity, so QTY shows what the DC ordered
+   * rather than only what a batch has machined so far. When omitted, quantity is
+   * the computed batch total (finished + rejection + rework + scrap + loss +
+   * remaining), matching the historical behaviour. */
+  declaredQtyOf?: (itemId: string | null) => number | null | undefined,
 ): MachiningMergeRow[] {
   const rows: MachiningMergeRow[] = []
   const seen = new Set<string>()
@@ -729,11 +744,19 @@ export function mergeMachiningRows(
     const rework = group.reduce((s, g) => s + (g.rework_quantity || 0), 0)
     const scrap = group.reduce((s, g) => s + (g.scrap_quantity || 0), 0)
     const loss = group.reduce((s, g) => s + (g.process_loss_quantity || 0), 0)
-    const remaining = latest.remaining_quantity || 0
-    // With matching units every unit of input ends up finished, rejected,
-    // reworked, scrapped, lost or still remaining, so that sum is the line's
-    // total material across all its batches.
-    const quantity = finished + rejection + rework + scrap + loss + remaining
+    const latestRemaining = latest.remaining_quantity || 0
+    // QTY is the line item's declared quantity when available - what the outward
+    // DC ordered - so a line machined in parts still shows its full ordered
+    // quantity instead of only the current batch's input. Falls back to the
+    // computed batch total when no declared quantity is supplied.
+    const declaredQty = declaredQtyOf?.(r.source_dc_item_id)
+    const quantity = declaredQty != null
+      ? toQty(declaredQty)
+      : toQty(finished + rejection + rework + scrap + loss + latestRemaining)
+    // Remaining is the ordered quantity less what came out finished
+    // (qty − finished). A continuation that machines the last of the material
+    // brings this to zero, matching the per-line tally on the outward DC.
+    const remaining = toQty(quantity - finished)
 
     rows.push({
       sourceDcItemId: r.source_dc_item_id,
@@ -748,7 +771,7 @@ export function mergeMachiningRows(
       rework: toQty(rework),
       scrap: toQty(scrap),
       loss: toQty(loss),
-      remaining: toQty(remaining),
+      remaining,
     })
   }
   return rows

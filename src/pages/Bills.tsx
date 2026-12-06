@@ -1,25 +1,42 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, Ban, Download, Plus, Printer, RotateCw, ZoomIn, ZoomOut } from 'lucide-react'
-import { Button, Card, EmptyState, Loading, PageTitle, Pagination, Status, TextArea } from '../components/ui'
+import { Button, Card, EmptyState, Loading, PageTitle, Pagination, Status, TextArea, OutwardStatus } from '../components/ui'
 import { DocumentPicker } from '../components/DocumentPicker'
 import { BillPaper } from '../components/BillPaper'
+import { SortableTh } from '../components/SortableTh'
 import { useAuth } from '../lib/auth'
 import { signedDocumentUrl, uploadDocument } from '../lib/documents'
-import { displayDate, explainError, friendlyError, money } from '../lib/format'
-import { billRemaining } from '../lib/calculations'
+import { displayDate, explainError, friendlyError, money, today } from '../lib/format'
+import { billRemaining, daysOverdue } from '../lib/calculations'
 import { db } from '../lib/db'
 import { dcApi } from '../lib/dc-api'
 import { qty } from '../lib/dc-quantities'
 import { challanPath } from '../lib/navigation'
 import { firstError, settleAll } from '../lib/async'
 import { billReferences } from '../lib/bill-references'
-import type { BillChallanSummary } from '../lib/dc-types'
+import type { BillChallanSummary, DcStatus } from '../lib/dc-types'
 import type { Attachment, Bill, BillItem } from '../lib/types'
+
+type OverdueRow = {
+  bill_id: string
+  bill_number: string
+  customer_id: string
+  customer_name: string
+  customer_gstin: string | null
+  bill_date: string
+  payment_status: Bill['payment_status']
+  grand_total: number
+  remaining_amount: number
+  deadline: string
+  days_overdue: number
+}
 
 export function Bills() {
   const { organization } = useAuth()
   const [rows, setRows] = useState<Bill[]>([])
+  const [overdueRows, setOverdueRows] = useState<OverdueRow[]>([])
+  const [customerTerms, setCustomerTerms] = useState<Map<string, number | null>>(new Map())
   const [search, setSearch] = useState('')
   const [fy, setFy] = useState('')
   const [status, setStatus] = useState('')
@@ -36,16 +53,70 @@ export function Bills() {
    */
   const [cancelled, setCancelled] = useState(false)
   const [restoringId, setRestoringId] = useState('')
-  useEffect(() => { setPage(1) }, [search, status, fy, cancelled])
+  /** The sort order for the Date column: newest first by default. */
+  const [dateDir, setDateDir] = useState<'asc' | 'desc'>('desc')
+  /** Customer filter: id of the selected customer, or '' for all. */
+  const [customerId, setCustomerId] = useState('')
+  /** Date range filter bounds (YYYY-MM-DD). */
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
+  /** All customers of this organization, for the customer dropdown. */
+  const [customers, setCustomers] = useState<Array<{ id: string; name: string }>>([])
+  /** Export CSV busy flag. */
+  const [exportBusy, setExportBusy] = useState(false)
+  useEffect(() => { setPage(1) }, [search, status, fy, cancelled, dateDir, customerId, dateFrom, dateTo])
+  // The per-customer payment terms, loaded once per organization so every bill
+  // row can compute its own deadline rather than assuming the company default.
+  useEffect(() => {
+    if (!organization) return
+    let active = true
+    void db.from('customers').select('id,payment_term_days').eq('organization_id', organization.id).is('deleted_at', null).then(({ data }) => {
+      if (!active) return
+      const map = new Map<string, number | null>()
+      for (const c of (data ?? []) as Array<{ id: string; payment_term_days: number | null }>) map.set(c.id, c.payment_term_days)
+      setCustomerTerms(map)
+    })
+    return () => { active = false }
+  }, [organization])
+
+  useEffect(() => {
+    if (!organization) return
+    let active = true
+    void db.from('customers').select('id,name').eq('organization_id', organization.id).is('deleted_at', null).order('name').then(({ data }) => {
+      if (!active) return
+      setCustomers((data ?? []).map(c => ({ id: c.id, name: c.name })))
+    })
+    return () => { active = false }
+  }, [organization])
+
   useEffect(() => {
     if (!organization) return
     let active = true
     const timer = window.setTimeout(async () => {
       setLoading(true)
       const trimmed = search.trim()
+
+      // Overdue filter: the server computes each deadline from the bill's own
+      // customer term (falling back to the company default), so it is the
+      // single source of truth for "which bills are overdue".
+      if (status === 'overdue') {
+        const { data, error: rpcError } = await db.rpc('overdue_bills', { org_id: organization.id })
+        if (active) {
+          const rows = ((data as OverdueRow[] | null) ?? []).filter(r =>
+            (!trimmed || r.bill_number.toLowerCase().includes(trimmed.toLowerCase()) || r.customer_name.toLowerCase().includes(trimmed.toLowerCase())) &&
+            (!customerId || r.customer_id === customerId)
+          )
+          setOverdueRows(rows); setCount(rows.length); setError(rpcError ? friendlyError(rpcError) : ''); setLoading(false)
+        }
+        return
+      }
+
       let query = db.from('bills').select('*', { count: 'exact' }).eq('organization_id', organization.id)
       if (cancelled) query = query.not('deleted_at', 'is', null)
       else query = query.is('deleted_at', null)
+      if (customerId) query = query.eq('customer_id', customerId)
+      if (dateFrom) query = query.gte('bill_date', dateFrom)
+      if (dateTo) query = query.lte('bill_date', dateTo)
       if (trimmed) {
         const escaped = trimmed.replace(/[\\%_"]/g, '\\$&')
         // A customer DC number identifies a bill only through the challans it
@@ -74,11 +145,11 @@ export function Bills() {
       }
       if (status) query = query.eq('payment_status', status as Bill['payment_status'])
       if (/^\d{4}-\d{2}$/.test(fy)) { const year = Number(fy.slice(0, 4)); query = query.gte('bill_date', `${year}-04-01`).lte('bill_date', `${year + 1}-03-31`) }
-      const { data, count: total, error: queryError } = await query.order('bill_date', { ascending: false }).range((page - 1) * 20, page * 20 - 1)
+      const { data, count: total, error: queryError } = await query.order('bill_date', { ascending: dateDir === 'asc' }).range((page - 1) * 20, page * 20 - 1)
       if (active) { setRows((data ?? []) as Bill[]); setCount(total ?? 0); setError(queryError ? friendlyError(queryError) : ''); setLoading(false) }
     }, search ? 250 : 0)
     return () => { active = false; window.clearTimeout(timer) }
-  }, [organization, search, status, fy, page, cancelled])
+  }, [organization, search, status, fy, page, cancelled, dateDir, customerId, dateFrom, dateTo])
   /**
    * Putting a cancelled bill back on the books. The RPC clears both the
    * deletion and the reason with it, bumps the version, and the bill
@@ -98,8 +169,59 @@ export function Bills() {
       setRestoringId('')
     }
   }
+
+  /** Export the currently filtered bills to CSV. */
+  async function exportCsv() {
+    if (!organization || exportBusy) return
+    setExportBusy(true); setError('')
+    try {
+      let query = db.from('bills').select('*').eq('organization_id', organization.id).is('deleted_at', null)
+      if (customerId) query = query.eq('customer_id', customerId)
+      if (dateFrom) query = query.gte('bill_date', dateFrom)
+      if (dateTo) query = query.lte('bill_date', dateTo)
+      if (status) query = query.eq('payment_status', status as Bill['payment_status'])
+      const { data, error: queryError } = await query.order('bill_date', { ascending: false })
+      if (queryError) throw queryError
+      const bills = (data ?? []) as Bill[]
+      const escapeCsv = (v: unknown) => {
+        const s = String(v ?? '')
+        if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`
+        return s
+      }
+      const lines = [
+        ['Bill No.', 'Date', 'Customer', 'GSTIN', 'Total', 'Remaining', 'Payment'].join(','),
+        ...bills.map(b => {
+          const overdue = daysOverdue(b, today(), termFor(b))
+          const payment = overdue > 0 ? 'Overdue' : b.payment_status
+          return [
+            escapeCsv(b.bill_number),
+            escapeCsv(displayDate(b.bill_date)),
+            escapeCsv(b.customer_name),
+            escapeCsv(b.customer_gstin ?? ''),
+            escapeCsv(money(b.grand_total)),
+            escapeCsv(money(billRemaining(b))),
+            escapeCsv(payment),
+          ].join(',')
+        }),
+      ].join('\n')
+      const blob = new Blob([lines], { type: 'text/csv;charset=utf-8;' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `bills-${today().replace(/-/g, '')}.csv`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+    } catch (cause) {
+      setError(friendlyError(cause))
+    } finally {
+      setExportBusy(false)
+    }
+  }
   const year = new Date().getFullYear()
-  return <><PageTitle eyebrow="FINANCIAL RECORDS" title="Bills" description="Every invoice, searchable and linked to its customer." action={organization?.role !== 'viewer' && <Link className="button button-primary" to="/bills/new"><Plus size={17} /> New bill</Link>} /><Card><div className="table-toolbar"><input aria-label="Search bills" placeholder="Search bill number or customer DC..." value={search} onChange={e => setSearch(e.target.value)} /><select aria-label="Financial year" value={fy} onChange={e => setFy(e.target.value)}><option value="">All financial years</option>{Array.from({ length: 8 }, (_, i) => year + 1 - i).map(y => <option value={`${y}-${String((y + 1) % 100).padStart(2, '0')}`} key={y}>{y}-{String((y + 1) % 100).padStart(2, '0')}</option>)}</select><select aria-label="Payment status" value={status} onChange={e => setStatus(e.target.value)}><option value="">All payments</option><option value="paid">Paid</option><option value="partial">Partial</option><option value="unpaid">Unpaid</option></select>{organization?.role === 'admin' && <label className="toolbar-check"><input type="checkbox" checked={cancelled} onChange={e => setCancelled(e.target.checked)} />Show cancelled bills</label>}</div>{error && <p role="alert" className="error-box">{error}</p>}{loading ? <Loading label="Loading bills..." /> : rows.length === 0 ? <EmptyState title={cancelled ? 'No cancelled bills' : 'No bills found'} description={cancelled ? 'Bills an administrator cancelled appear here while they stay cancelled.' : 'Create your first bill or adjust the filters.'} action={organization?.role !== 'viewer' && !cancelled ? 'Create bill' : undefined} href="/bills/new" /> : <><div className="table-scroll"><table><thead><tr><th>Bill no.</th><th>Date</th><th>Customer</th>{!cancelled && <th>GSTIN</th>}<th>Total</th>{cancelled ? <><th>Cancelled for</th><th aria-label="Restore" /></> : <><th>Remaining</th><th>Payment</th></>}</tr></thead><tbody>{rows.map(b => cancelled ? <tr key={b.id}><td className="mono">{b.bill_number}</td><td>{displayDate(b.bill_date)}</td><td><Link to={`/customers/${b.customer_id}`}>{b.customer_name}</Link></td><td className="amount">{money(b.grand_total)}</td><td>{b.cancellation_reason || <span className="muted">No reason recorded</span>}</td><td><Button variant="secondary" disabled={restoringId === b.id} onClick={() => void restore(b.id)}>{restoringId === b.id ? 'Restoring...' : 'Restore'}</Button></td></tr> : <tr key={b.id}><td><Link className="table-primary" to={`/bills/${b.id}`}>{b.bill_number}</Link></td><td>{displayDate(b.bill_date)}</td><td><Link to={`/customers/${b.customer_id}`}>{b.customer_name}</Link></td><td className="mono">{b.customer_gstin || '—'}</td><td className="amount">{money(b.grand_total)}</td><td className="amount">{money(billRemaining(b))}</td><td><Status value={b.payment_status} /></td></tr>)}</tbody></table></div><Pagination page={page} count={count} size={20} onChange={setPage} /></>}</Card></>
+  const termFor = (bill: { customer_id: string }) => customerTerms.get(bill.customer_id) ?? organization?.payment_term_days ?? 45
+  return <><PageTitle eyebrow="FINANCIAL RECORDS" title="Bills" description="Every invoice, searchable and linked to its customer." action={organization?.role !== 'viewer' && <Link className="button button-primary" to="/bills/new"><Plus size={17} /> New bill</Link>} /><Card><div className="table-toolbar"><input aria-label="Search bills" placeholder="Search bill number or customer DC..." value={search} onChange={e => setSearch(e.target.value)} /><select aria-label="Customer" value={customerId} onChange={e => setCustomerId(e.target.value)}><option value="">All customers</option>{customers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select><select aria-label="Financial year" value={fy} onChange={e => setFy(e.target.value)}><option value="">All financial years</option>{Array.from({ length: 8 }, (_, i) => year + 1 - i).map(y => <option value={`${y}-${String((y + 1) % 100).padStart(2, '0')}`} key={y}>{y}-{String((y + 1) % 100).padStart(2, '0')}</option>)}</select><select aria-label="Payment status" value={status} onChange={e => setStatus(e.target.value)}><option value="">All payments</option><option value="overdue">Overdue</option><option value="paid">Paid</option><option value="partial">Partial</option><option value="unpaid">Unpaid</option></select><input aria-label="From date" type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)} /><input aria-label="To date" type="date" value={dateTo} onChange={e => setDateTo(e.target.value)} />{organization?.role === 'admin' && <label className="toolbar-check"><input type="checkbox" checked={cancelled} onChange={e => setCancelled(e.target.checked)} />Show cancelled bills</label>}<Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>{exportBusy ? 'Exporting...' : <><Download size={14} /> Export CSV</>}</Button></div>{error && <p role="alert" className="error-box">{error}</p>}{loading ? <Loading label="Loading bills..." /> : status === 'overdue' ? (overdueRows.length === 0 ? <EmptyState title="No overdue bills" description="Every bill is within its payment deadline." /> : <><div className="table-scroll"><table><thead><tr><th>Bill no.</th><th>Date</th><th>Customer</th><th>GSTIN</th><th>Total</th><th>Outstanding</th><th>Deadline</th><th>Overdue</th></tr></thead><tbody>{overdueRows.map(b => <tr key={b.bill_id}><td><Link className="table-primary" to={`/bills/${b.bill_id}`}>{b.bill_number}</Link></td><td>{displayDate(b.bill_date)}</td><td><Link to={`/customers/${b.customer_id}`}>{b.customer_name}</Link></td><td className="mono">{b.customer_gstin || '—'}</td><td className="amount">{money(b.grand_total)}</td><td className="amount">{money(b.remaining_amount)}</td><td>{displayDate(b.deadline)}</td><td><Status value="overdue" label={`${b.days_overdue} day${b.days_overdue === 1 ? '' : 's'}`} /></td></tr>)}</tbody></table></div></>) : rows.length === 0 ? <EmptyState title={cancelled ? 'No cancelled bills' : 'No bills found'} description={cancelled ? 'Bills an administrator cancelled appear here while they stay cancelled.' : 'Create your first bill or adjust the filters.'} action={organization?.role !== 'viewer' && !cancelled ? 'Create bill' : undefined} href="/bills/new" /> : <><div className="table-scroll"><table><thead><tr><th>Bill no.</th><SortableTh label="Date" active direction={dateDir} onToggle={() => setDateDir(d => d === 'asc' ? 'desc' : 'asc')} /><th>Customer</th>{!cancelled && <th>GSTIN</th>}<th>Total</th>{cancelled ? <><th>Cancelled for</th><th aria-label="Restore" /></> : <><th>Remaining</th><th>Payment</th></>}</tr></thead><tbody>{rows.map(b => cancelled ? <tr key={b.id}><td className="mono">{b.bill_number}</td><td>{displayDate(b.bill_date)}</td><td><Link to={`/customers/${b.customer_id}`}>{b.customer_name}</Link></td><td className="amount">{money(b.grand_total)}</td><td>{b.cancellation_reason || <span className="muted">No reason recorded</span>}</td><td><Button variant="secondary" disabled={restoringId === b.id} onClick={() => void restore(b.id)}>{restoringId === b.id ? 'Restoring...' : 'Restore'}</Button></td></tr> : <tr key={b.id}><td><Link className="table-primary" to={`/bills/${b.id}`}>{b.bill_number}</Link></td><td>{displayDate(b.bill_date)}</td><td><Link to={`/customers/${b.customer_id}`}>{b.customer_name}</Link></td><td className="mono">{b.customer_gstin || '—'}</td><td className="amount">{money(b.grand_total)}</td><td className="amount">{money(billRemaining(b))}</td><td>{(() => { const overdue = daysOverdue(b, today(), termFor(b)); return overdue > 0 ? <Status value="overdue" label={`Overdue · ${overdue}d`} /> : <Status value={b.payment_status} /> })()}</td></tr>)}</tbody></table></div><Pagination page={page} count={count} size={20} onChange={setPage} /></>}</Card></>
 }
 
 export function DocumentViewer({ attachment }: { attachment: Attachment }) {
@@ -138,6 +260,9 @@ export function BillDetail() {
     () => billReferences(bill ?? { customer_dc_reference: null }, linkedChallans),
     [bill, linkedChallans],
   )
+  // Payment terms rendered under Terms and Conditions: the customer's own
+  // payment_term_days, falling back to the organisation default of 30 days.
+  const [paymentTerms, setPaymentTerms] = useState<string[]>([])
   const [pdfBusy, setPdfBusy] = useState(false)
   useEffect(() => {
     if (!id || !organization) return
@@ -174,6 +299,25 @@ export function BillDetail() {
       .catch(() => { if (active) setLinkedChallans([]) })
     return () => { active = false }
   }, [id, organization])
+  // Fetch the customer's payment term days so the terms and conditions can
+  // quote them. Null means the organisation default (30 days) applies.
+  useEffect(() => {
+    if (!id || !organization || !bill) return
+    let active = true
+    void db.from('customers').select('payment_term_days').eq('id', bill.customer_id).eq('organization_id', organization.id).is('deleted_at', null).single()
+      .then(({ data, error }) => {
+        if (!active) return
+        if (error) { setPaymentTerms([]); return }
+        const days = (data as { payment_term_days: number | null })?.payment_term_days ?? organization.payment_term_days ?? 30
+        setPaymentTerms([
+          `All invoices are payable within ${days} days from the date of invoice.`,
+          'Any additional services requested by the client shall be subjected to additional fees.',
+          'Both parties agree to keep all information exchanged during the project confidential.',
+          'By accepting this invoice, the client agrees to abide by these terms and conditions.',
+        ])
+      })
+    return () => { active = false }
+  }, [id, organization, bill])
   async function addDocument(file: File) {
     if (!bill || !organization) return
     setUploading(true); setError('')
@@ -216,7 +360,12 @@ export function BillDetail() {
         address: organization?.address ?? null,
         phone: organization?.phone ?? null,
         email: organization?.email ?? null,
-      }, references)
+        bank_name: organization?.bank_name ?? null,
+        bank_account_name: organization?.bank_account_name ?? null,
+        bank_account_number: organization?.bank_account_number ?? null,
+        bank_ifsc: organization?.bank_ifsc ?? null,
+        bank_branch: organization?.bank_branch ?? null,
+      }, references, paymentTerms)
     } catch (cause) {
       setError(friendlyError(cause))
     } finally {
@@ -247,7 +396,7 @@ export function BillDetail() {
           <Link to="/settings">Add the company details</Link> before sending this invoice to a customer.
         </p>
       )}
-    <BillPaper bill={bill} items={items} company={{ name: organization?.name ?? 'Organization', gstin: organization?.gstin ?? null, address: organization?.address ?? null, phone: organization?.phone ?? null, email: organization?.email ?? null }} references={references} />
+    <BillPaper bill={bill} items={items} company={{ name: organization?.name ?? 'Organization', gstin: organization?.gstin ?? null, address: organization?.address ?? null, phone: organization?.phone ?? null, email: organization?.email ?? null, bank_name: organization?.bank_name ?? null, bank_account_name: organization?.bank_account_name ?? null, bank_account_number: organization?.bank_account_number ?? null, bank_ifsc: organization?.bank_ifsc ?? null, bank_branch: organization?.bank_branch ?? null }} references={references} paymentTerms={paymentTerms} />
     <div className="no-print documents-section"><div className="section-header"><h2>Challans this bill pays for</h2></div>{linkedChallans.length ? (
       <>
         <p className="muted">
@@ -272,7 +421,7 @@ export function BillDetail() {
                   <td className="num">{challan.line_count}</td>
                   <td className="num">{qty(challan.total_dispatched)}</td>
                   <td className="num">{qty(challan.total_delivered)}</td>
-                  <td><Status value={challan.dc_status} /></td>
+                  <td><OutwardStatus value={challan.dc_status as DcStatus} /></td>
                 </tr>
               ))}
             </tbody>

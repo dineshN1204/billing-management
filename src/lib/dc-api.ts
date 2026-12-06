@@ -47,6 +47,14 @@ async function callWithoutArguments<T>(name: string): Promise<T> {
   return (data ?? null) as T
 }
 
+/** One row of the bill numbering settings, per workspace. */
+export type BillSetting = {
+  organization_id: string
+  prefix: string
+  segment_code: string
+  padding: number
+}
+
 /** One row of the DC register, which joins the referenced inward challan's number. */
 export type DcListRow = {
   id: string
@@ -254,6 +262,11 @@ export const dcApi = {
     return (data ?? []) as DcBillableLine[]
   },
 
+  /** Record billing against challan lines after a bill is saved. */
+  async billDcLines(organizationId: string, payload: Record<string, unknown>) {
+    return call<Record<string, unknown>>('bill_dc_lines', withOrg(payload, organizationId))
+  },
+
   /** Bills reachable through a customer DC number on one of their challans. */
   async billsForCustomerDc(organizationId: string, query: string) {
     const { data, error } = await queryWithRetry(() => db.rpc('bill_ids_for_customer_dc' as never, {
@@ -287,6 +300,26 @@ export const dcApi = {
     } as never))
     if (error) throw error
     return (data as { bill_number: string } | null)?.bill_number ?? null
+  },
+
+  /**
+   * The DC number the form offers before anything is saved.
+   *
+   * A read: it does not take the number, so a form that is opened and closed
+   * leaves no gap in the series. The number the challan is actually saved with
+   * is the one the save RPC chooses, which is authoritative — the number shown
+   * here may have been taken by somebody else in the meantime. A reference
+   * inward challan asks for the mirrored outward number (migration 0035).
+   */
+  async nextDcNumber(organizationId: string, dcType: string, date: string, referenceInwardId?: string | null) {
+    const { data, error } = await queryWithRetry(() => db.rpc('dc_next_number' as never, {
+      p_org: organizationId,
+      p_dc_type: dcType,
+      p_date: date,
+      p_reference_inward_dc_id: referenceInwardId ?? null,
+    } as never))
+    if (error) throw error
+    return typeof data === 'string' ? data : null
   },
 
   /**
@@ -460,11 +493,15 @@ export const dcApi = {
   },
 
   async materialRejections(organizationId: string, from?: string, to?: string) {
-    return rows(await db.rpc('dc_material_rejections' as never, { p_org: organizationId, p_from: from || null, p_to: to || null } as never))
+    return rows(await queryWithRetry(() => db.rpc('dc_material_rejections' as never, { p_org: organizationId, p_from: from || null, p_to: to || null } as never)))
   },
 
   async machiningRejections(organizationId: string, from?: string, to?: string) {
-    return rows(await db.rpc('dc_machining_rejections' as never, { p_org: organizationId, p_from: from || null, p_to: to || null } as never))
+    return rows(await queryWithRetry(() => db.rpc('dc_machining_rejections' as never, { p_org: organizationId, p_from: from || null, p_to: to || null } as never)))
+  },
+
+  async outwardDeliveryRejections(organizationId: string, from?: string, to?: string) {
+    return rows(await queryWithRetry(() => db.rpc('dc_outward_delivery_rejections' as never, { p_org: organizationId, p_from: from || null, p_to: to || null } as never)))
   },
 
   async variance(organizationId: string, from?: string, to?: string) {
@@ -504,6 +541,25 @@ export const dcApi = {
   updateSettings: (organizationId: string, payload: Record<string, unknown>) =>
     // dc_update_settings returns the whole jsonb array of settings, not one row.
     call<DcSetting[]>('dc_update_settings', withOrg(payload, organizationId)),
+
+  /**
+   * The bill numbering settings for a workspace: prefix, segment and padding.
+   *
+   * The row is created lazily by the numbering functions on first use, so a
+   * workspace that has never saved a bill has no row yet - and the caller gets
+   * null, which is the signal to show the defaults. A read failure throws.
+   */
+  billSettings: async (organizationId: string): Promise<BillSetting | null> => {
+    const result = await settle(() => queryWithRetry(() =>
+      db.from('bill_settings').select('*').eq('organization_id', organizationId)))
+    if (!result.ok) throw result.error
+    if (result.value.error) throw result.value.error
+    const rows = (result.value.data ?? []) as BillSetting[]
+    return rows[0] ?? null
+  },
+
+  updateBillSettings: (organizationId: string, payload: Record<string, unknown>) =>
+    call<BillSetting>('bill_update_settings', withOrg(payload, organizationId)),
 
   options: async (organizationId: string, group?: string): Promise<DcOption[]> => {
     // Throws on failure, for the same reason: an empty option list collapsed every

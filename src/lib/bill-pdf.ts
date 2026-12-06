@@ -30,23 +30,27 @@ export type Company = {
   phone?: string | null
   email?: string | null
   state_code?: string | null
+  bank_name?: string | null
+  bank_account_number?: string | null
+  bank_account_name?: string | null
+  bank_ifsc?: string | null
+  bank_branch?: string | null
 }
 
-const EM = '\u2014'
-
-/** A label and its value, stacked label-above-value the way the challan PDF does it. */
-const pairs = (rows: Array<[string, string]>): Content => ({
-  stack: rows.flatMap(([label, value]) => [
-    { text: label.toUpperCase(), style: 'label', margin: [0, 0, 0, 2] },
-    { text: value, style: 'value', margin: [0, 0, 0, 6] },
-  ]),
-})
+const EM = '—'
 
 const ink = '#1b2f38'
 const muted = '#78928e'
 const rule = '#d5dfe1'
 const band = '#f2f6f5'
 const strong = '#1b5c50'
+
+/** A label and its value, stacked label-above-value the way the challan PDF does it. Returns Content[]. */
+const pairs = (rows: Array<[string, string]>): Content[] =>
+  rows.flatMap(([label, value]) => [
+    { text: label.toUpperCase(), style: 'label', margin: [0, 0, 0, 2] },
+    { text: value, style: 'value', margin: [0, 0, 0, 6] },
+  ])
 
 const text = (value: string | null | undefined, fallback: string = EM) =>
   (value && value.trim() ? value : fallback)
@@ -64,14 +68,6 @@ function share(...weights: number[]): string[] {
   const last = Number((100 - parts.reduce((sum, part) => sum + part, 0)).toFixed(4))
   return [...parts.map(part => `${part}%`), `${last}%`]
 }
-
-/**
- * pdfmake's own types reject a table whose body cells carry the properties this
- * layout legitimately uses, so tables are assembled here and handed over as
- * `Content`.
- */
-const table = (widths: string[], body: TableCell[]): Content =>
-  ({ table: { headerRows: 1, widths, body }, layout: 'lightHorizontalLines' }) as unknown as Content
 
 /** A header cell, centred in its column. */
 const head = (value: string): ContentText => ({ text: value, style: 'th', alignment: 'center' })
@@ -91,15 +87,15 @@ function itemRows(items: BillItem[], hasDiscount: boolean): TableCell[] {
   const rows: TableCell[] = [
     [
       head('#'),
-      head('Description'),
+      head('PRODUCT'),
       head('HSN'),
-      head('Quantity'),
-      head('Rate (Rs.)'),
-      ...(hasDiscount ? [head('Discount (Rs.)')] : []),
-      head('Taxable (Rs.)'),
+      head('QUANTITY'),
+      head('RATE (RS.)'),
+      ...(hasDiscount ? [head('DISCOUNT (RS.)')] : []),
+      head('TAXABLE (RS.)'),
       head('GST %'),
-      head('Tax (Rs.)'),
-      head('Amount (Rs.)'),
+      head('TAX (RS.)'),
+      head('AMOUNT (RS.)'),
     ],
   ]
 
@@ -107,8 +103,9 @@ function itemRows(items: BillItem[], hasDiscount: boolean): TableCell[] {
     rows.push([
       plain(String(index + 1)),
       plain([
-        item.product_name,
-        item.description ? { text: item.description, style: 'sub' } : '',
+        item.product_code || item.product_name,
+        ...(item.product_code && item.product_name ? [{ text: item.product_name, style: 'sub' }] : []),
+        ...(item.description && item.description !== item.product_name ? [{ text: item.description, style: 'sub' }] : []),
       ]),
       plain(item.hsn_code ?? ''),
       num(`${plainAmount(item.quantity)} ${item.unit}`),
@@ -131,28 +128,6 @@ function itemRows(items: BillItem[], hasDiscount: boolean): TableCell[] {
  * rate-wise summary is for. CGST and SGST are shown separately for a bill
  * within the state and IGST for a bill to another state - never both.
  */
-function taxSummaryRows(items: BillItem[], taxMode: 'intra' | 'inter'): TableCell[] {
-  const rates = [...new Set(items.map(item => Number(item.gst_rate)))].sort((a, b) => a - b)
-  const rows: TableCell[] = [
-    taxMode === 'intra'
-      ? [head('GST rate'), head('Taxable (Rs.)'), head('CGST (Rs.)'), head('SGST (Rs.)')]
-      : [head('GST rate'), head('Taxable (Rs.)'), head('IGST (Rs.)')],
-  ]
-
-  for (const rate of rates) {
-    const lines = items.filter(item => Number(item.gst_rate) === rate)
-    const taxable = lines.reduce((sum, item) => sum + Number(item.taxable_amount), 0)
-    const cgst = lines.reduce((sum, item) => sum + Number(item.cgst_amount), 0)
-    const sgst = lines.reduce((sum, item) => sum + Number(item.sgst_amount), 0)
-    const igst = lines.reduce((sum, item) => sum + Number(item.igst_amount), 0)
-    rows.push(taxMode === 'intra'
-      ? [num(`${plainAmount(rate)}%`), num(plainAmount(taxable)), num(plainAmount(cgst)), num(plainAmount(sgst))]
-      : [num(`${plainAmount(rate)}%`), num(plainAmount(taxable)), num(plainAmount(igst))])
-  }
-
-  return rows
-}
-
 /**
  * The totals, laid out like the on-screen preview: a label above its value, both
  * centred, in two columns - Subtotal | Taxable amount on the first row, the tax
@@ -166,18 +141,18 @@ function taxSummaryRows(items: BillItem[], taxMode: 'intra' | 'inter'): TableCel
  */
 function totalsGrid(bill: Bill, hasDiscount: boolean): Content[] {
   const rows: Array<[string, string]> = [
-    ['Subtotal', plainAmount(bill.subtotal)],
-    ...(hasDiscount ? [[`Discount`, `- ${plainAmount(bill.discount_total)}`] as [string, string]] : []),
-    ['Taxable amount', plainAmount(bill.taxable_amount)],
+    ['Subtotal', `Rs. ${plainAmount(bill.subtotal)}`],
+    ...(hasDiscount ? [[`Discount`, `- Rs. ${plainAmount(bill.discount_total)}`] as [string, string]] : []),
+    ['Taxable amount', `Rs. ${plainAmount(bill.taxable_amount)}`],
   ]
   if (bill.tax_mode === 'intra') {
-    rows.push(['CGST', plainAmount(bill.cgst_amount)] as [string, string])
-    rows.push(['SGST', plainAmount(bill.sgst_amount)] as [string, string])
+    rows.push(['CGST', `Rs. ${plainAmount(bill.cgst_amount)}`] as [string, string])
+    rows.push(['SGST', `Rs. ${plainAmount(bill.sgst_amount)}`] as [string, string])
   } else {
-    rows.push(['IGST', plainAmount(bill.igst_amount)] as [string, string])
+    rows.push(['IGST', `Rs. ${plainAmount(bill.igst_amount)}`] as [string, string])
   }
   if (Number(bill.cess_amount) > 0) {
-    rows.push(['Cess', plainAmount(bill.cess_amount)] as [string, string])
+    rows.push(['Cess', `Rs. ${plainAmount(bill.cess_amount)}`] as [string, string])
   }
 
   const cell = (pair: [string, string]): Content => ({
@@ -199,7 +174,7 @@ function totalsGrid(bill: Bill, hasDiscount: boolean): Content[] {
     alignment: 'center',
     stack: [
       { text: 'Grand total', fontSize: 9, color: strong, margin: [0, 8, 0, 2] },
-      { text: plainAmount(bill.grand_total), fontSize: 11, color: strong, bold: true },
+      { text: `Rs. ${plainAmount(bill.grand_total)}`, fontSize: 11, color: strong, bold: true },
     ],
   })
 
@@ -218,6 +193,7 @@ export function buildBillDefinition(
   items: BillItem[],
   company: Company,
   references: BillReferences,
+  paymentTerms: string[] = [],
 ): TDocumentDefinitions {
   const hasDiscount = Number(bill.discount_total) > 0
 
@@ -228,20 +204,20 @@ export function buildBillDefinition(
         width: '58%',
         stack: [
           { text: company.name, fontSize: 15, bold: true, color: ink },
-          company.address ? { text: company.address, style: 'body' } : '',
-          company.phone ? { text: `Phone: ${company.phone}`, style: 'body' } : '',
-          company.email ? { text: `Email: ${company.email}`, style: 'body' } : '',
-          company.gstin ? { text: `GSTIN: ${company.gstin}`, style: 'body' } : '',
+          company.address ? { text: company.address, style: 'body', color: '#4a5f6a' } : '',
+          company.phone ? { text: `Phone: ${company.phone}`, style: 'body', color: '#4a5f6a' } : '',
+          company.email ? { text: `Email: ${company.email}`, style: 'body', color: '#4a5f6a' } : '',
+          company.gstin ? { text: `GSTIN: ${company.gstin}`, style: 'body', color: '#4a5f6a' } : '',
         ],
       },
       {
         width: '42%',
         alignment: 'right',
         stack: [
-          { text: 'TAX INVOICE', fontSize: 16, bold: true, color: ink, margin: [0, 0, 0, 4] },
+          { text: 'TAX INVOICE', fontSize: 16, bold: true, color: muted, margin: [0, 0, 0, 4] },
           { text: `Bill No: ${bill.bill_number}`, fontSize: 12, bold: true, color: ink },
-          { text: `Bill Date: ${displayDate(bill.bill_date)}`, style: 'body' },
-          { text: `Financial year: ${bill.financial_year}`, style: 'body' },
+          { text: `Bill Date: ${displayDate(bill.bill_date)}`, style: 'body', color: '#4a5f6a', alignment: 'right' },
+          { text: `Financial year: ${bill.financial_year}`, style: 'body', color: '#4a5f6a', alignment: 'right' },
         ],
       },
     ],
@@ -261,10 +237,10 @@ export function buildBillDefinition(
             stack: [
               { text: 'BILLED TO', style: 'label', margin: [0, 0, 0, 3] },
               { text: bill.customer_name, style: 'value', bold: true },
-              bill.customer_address ? { text: bill.customer_address, style: 'body' } : '',
-              bill.customer_gstin ? { text: `GSTIN: ${bill.customer_gstin}`, style: 'body' } : '',
-              bill.customer_phone ? { text: `Phone: ${bill.customer_phone}`, style: 'body' } : '',
-              bill.customer_email ? { text: `Email: ${bill.customer_email}`, style: 'body' } : '',
+              bill.customer_address ? { text: bill.customer_address, style: 'body', color: '#4a5f6a' } : '',
+              bill.customer_gstin ? { text: `GSTIN: ${bill.customer_gstin}`, style: 'body', color: '#4a5f6a' } : '',
+              bill.customer_phone ? { text: `Phone: ${bill.customer_phone}`, style: 'body', color: '#4a5f6a' } : '',
+              bill.customer_email ? { text: `Email: ${bill.customer_email}`, style: 'body', color: '#4a5f6a' } : '',
             ],
           },
           {
@@ -312,7 +288,7 @@ export function buildBillDefinition(
                 width: references.outwardDcNumbers.length > 0 ? '50%' : '100%',
                 stack: [{
                   columns: [
-                    { text: 'Customer DC', style: 'label', width: '40%' },
+                    { text: 'CUSTOMER DC', style: 'label', width: '40%' },
                     { text: references.customerDcNumbers.join(', ') || EM, style: 'body', width: '60%' },
                   ],
                 }],
@@ -323,7 +299,7 @@ export function buildBillDefinition(
                 width: references.customerDcNumbers.length > 0 ? '50%' : '100%',
                 stack: [{
                   columns: [
-                    { text: 'Outward DC', style: 'label', width: '40%' },
+                    { text: 'OUTWARD DC', style: 'label', width: '40%' },
                     { text: references.outwardDcNumbers.join(', ') || EM, style: 'body', width: '60%' },
                   ],
                 }],
@@ -343,7 +319,6 @@ export function buildBillDefinition(
         stack: [
           { text: 'AMOUNT IN WORDS', style: 'label', margin: [0, 0, 0, 3] },
           { text: amountInWords(Number(bill.grand_total)), style: 'value' },
-          bill.notes ? { text: `Notes: ${bill.notes}`, style: 'sub', margin: [0, 8, 0, 0] } : '',
         ],
       },
       {
@@ -353,18 +328,9 @@ export function buildBillDefinition(
     ],
   }
 
-  const signature: Content = {
-    alignment: 'right',
-    stack: [
-      { text: `For ${company.name}`, style: 'value', margin: [0, 0, 0, 22] },
-      { text: '____________________________', style: 'value' },
-      { text: 'Authorised signatory', style: 'label', margin: [0, 4, 0, 0] },
-    ],
-  }
-
   return {
     pageSize: 'A4',
-    pageMargins: [36, 32, 36, 96],
+    pageMargins: [36, 32, 36, 220],
     info: {
       title: `Tax Invoice ${bill.bill_number}`,
       author: company.name,
@@ -380,36 +346,89 @@ export function buildBillDefinition(
       value: { fontSize: 9, color: ink },
       body: { fontSize: 9, color: ink },
     },
-    /* The signature belongs to the signed document, so it prints once, on the
-       last page, in the bottom margin that pageMargins reserves for it. The
-       extra bottom margin (was 40pt) is the only padding change - the body
-       still keeps its A4 left/right/top margins. The footer is inset by the
-       page's left/right margins so the signatory lines up with the item table
-       instead of starting at the page edge. */
+    /* Bank details + signature + terms are pinned to the physical bottom edge of
+       the page via the last-page footer, so a one-item bill still shows them at
+       the very bottom instead of right under the totals. */
     footer: (currentPage: number, pageCount: number) =>
-      currentPage === pageCount ? { margin: [36, 0, 36, 0], stack: [signature] } : '',
+      currentPage === pageCount ? bottomBlock(company, paymentTerms) : '',
     content: [
       header,
       { canvas: [{ type: 'line', x1: 0, y1: 0, x2: 595 - 72, y2: 0, lineWidth: 1, lineColor: rule }] },
       billedTo,
       referenceBlock,
       { margin: [0, 8, 0, 0], table: { headerRows: 1, widths: itemTableWidths(hasDiscount), body: itemRows(items, hasDiscount) } } as unknown as Content,
-      { margin: [0, 12, 0, 0], stack: [
-        { text: 'TAX SUMMARY', style: 'label', margin: [0, 0, 0, 4] },
-        table(
-          bill.tax_mode === 'intra' ? share(1, 1.4, 1.4, 1.4) : share(1, 1.6, 1.6),
-          taxSummaryRows(items, bill.tax_mode),
-        ),
-      ] },
       totals,
     ],
   }
 }
 
+/**
+ * Bank details printed bottom-left on every bill, only when any bank field is on
+ * file. Flat lines exactly as the on-screen preview draws them - the bank name
+ * alone on its own line, then one "Label: value" line per field - rather than a
+ * label stacked above every value. The stacked form doubled the block's height
+ * and pushed IFSC and the terms past the bottom of the page in the real PDF.
+ */
+const bankDetails = (company: Company): Content => {
+  const lines: Content[] = []
+  if (company.bank_name) lines.push({ text: company.bank_name, style: 'body', margin: [0, 0, 0, 1] })
+  if (company.bank_branch) lines.push({ text: `Branch: ${company.bank_branch}`, style: 'body', margin: [0, 0, 0, 1] })
+  if (company.bank_account_name) lines.push({ text: `A/c Name: ${company.bank_account_name}`, style: 'body', margin: [0, 0, 0, 1] })
+  if (company.bank_account_number) lines.push({ text: `Account No.: ${company.bank_account_number}`, style: 'body', margin: [0, 0, 0, 1] })
+  if (company.bank_ifsc) lines.push({ text: `IFSC: ${company.bank_ifsc}`, style: 'sub', margin: [0, 0, 0, 6] })
+  if (lines.length === 0) return ''
+  return {
+    stack: [
+      { text: 'Pay using UPI / Bank', style: 'label', margin: [0, 0, 0, 3] },
+      ...lines,
+    ],
+  }
+}
+
+/**
+ * Bank details left and authorised signature right, on the same level at the
+ * bottom of the page. Below them come Notes and Terms and Conditions.
+ * When there are no bank fields on file, only the signature block prints
+ * (right-aligned as before).
+ */
+const bottomBlock = (
+  company: Company,
+  paymentTerms: string[],
+): Content => {
+  const signatureStack: Content[] = [
+    { text: `For ${company.name}`, style: 'value', margin: [0, 20, 0, 22] },
+    { text: '____________________________', style: 'value' },
+    { text: 'Authorised signatory', style: 'label', margin: [0, 20, 0, 0] },
+  ]
+  const signature: Content = { alignment: 'right', stack: signatureStack }
+
+  const bank = bankDetails(company)
+  const bottom: Content[] = []
+  if (paymentTerms.length > 0) {
+    bottom.push(
+      { text: 'TERMS AND CONDITIONS:', style: 'label', margin: [0, 12, 0, 30] },
+      ...paymentTerms.map(term => ({ text: term, style: 'body', margin: [0, 0, 0, 30] } as Content)),
+    )
+  }
+
+  const leftColumn: Content[] = []
+  if (bank !== '') leftColumn.push(bank)
+  leftColumn.push(...bottom)
+
+  if (leftColumn.length === 0) return signature
+  return {
+    columns: [
+      { width: '50%', stack: leftColumn },
+      { width: '22%', stack: signatureStack },
+    ],
+    columnGap: 10,
+  } as unknown as Content
+}
+
 /** Widths for the item table, with or without the discount column. */
 function itemTableWidths(hasDiscount: boolean): string[] {
   return hasDiscount
-    ? share(0.35, 1.8, 0.7, 0.9, 0.8, 0.8, 0.9, 0.6, 0.85, 1.0)
+    ? share(0.35, 1.8, 0.7, 0.9, 0.8, 0.8, 0.9, 0.6, 0.85, 1.5)
     : share(0.35, 2.1, 0.75, 0.95, 0.9, 1.05, 0.7, 0.95, 1.1)
 }
 
@@ -425,12 +444,13 @@ export async function downloadBillPdf(
   items: BillItem[],
   company: Company,
   references: BillReferences,
+  paymentTerms: string[] = [],
 ): Promise<void> {
   const pdfmakeModule = (await import('pdfmake')) as unknown as Interop<PdfMake>
   const pdfmake = pdfmakeModule.default ?? pdfmakeModule
   await registerPdfFonts(pdfmake)
 
-  const document = buildBillDefinition(bill, items, company, references)
+  const document = buildBillDefinition(bill, items, company, references, paymentTerms)
   const safeName = bill.bill_number.replace(/[\\/:*?"<>|]/g, '-')
   await pdfmake.createPdf(document).download(`${safeName}.pdf`)
 }

@@ -90,6 +90,7 @@ const machiningResult = (overrides: Partial<DcMachiningResult> = {}): DcMachinin
   input_quantity: 1000, input_unit: 'NOS', accepted_output_quantity: 960, output_unit: 'NOS',
   machining_rejection_quantity: 20, rework_quantity: 10, scrap_quantity: 5, process_loss_quantity: 5,
   remaining_quantity: 0,
+  created_at: '2026-10-05T09:00:00Z',
   unit_conversion: false, loss_reason: 'Handling', rejection_reason: 'Bore out of tolerance',
   inspection_report: 'IR-2', operator_name: 'Ravi', inspector_name: 'Sabari', corrective_action: null,
   remarks: null,
@@ -124,11 +125,11 @@ describe('Challan document generation', () => {
     expect(footer).toContain('not a tax invoice')
   })
 
-  it('shows the inspection outcome on an inward challan', () => {
+  it('shows the material receipt type on an inward challan', () => {
     const serialised = JSON.stringify(buildDcDefinition(bundle(), company).content)
-    expect(serialised).toContain('RECEIPT AND INSPECTION SUMMARY')
-    expect(serialised).toContain('960')
-    expect(serialised).toContain('20')
+    expect(serialised).toContain('MATERIAL RECEIPT TYPE')
+    expect(serialised).toContain('customer_owned')
+    expect(serialised).not.toContain('RECEIPT AND INSPECTION SUMMARY')
   })
 
   it('keeps the external challan number separate from our own reference', () => {
@@ -162,7 +163,7 @@ describe('Challan document generation', () => {
     })
     const serialised = JSON.stringify(buildDcDefinition(outward, company).content)
     expect(serialised).toContain('MACHINING AND PROCESSING RESULTS')
-    for (const heading of ['Quantity', 'Finished', 'Rejected', 'Rework', 'Scrap', 'Loss', 'Remaining']) {
+    for (const heading of ['QUANTITY', 'FINISHED', 'REJECTED', 'REWORK', 'SCRAP', 'LOSS', 'REMAINING']) {
       expect(serialised, `${heading} was not printed`).toContain(heading)
     }
     expect(serialised).toContain('CNC Turning')
@@ -185,24 +186,29 @@ describe('Challan document generation', () => {
   })
 
   it('prints the receipt quantities on the document', () => {
-    // The party signs for what arrived and what was accepted. Shortage and the
-    // inspection state are not mandatory on the paper, so they stay on the
-    // screen and in the receipt summary below the item table.
+    // The party signs for what was declared and what arrived. Shortage and
+    // excess are independent columns: each appears only when at least one line
+    // actually carries that variance. The default line is declared 1000 and
+    // received 990, so shortage shows but excess does not.
     const serialised = JSON.stringify(buildDcDefinition(bundle(), company).content)
-    for (const heading of ['Declared', 'Received', 'Accepted', 'Rejected']) {
-      expect(serialised, `${heading} was not printed`).toContain(heading)
-    }
-    // The declared quantity appears nowhere else on an inward challan.
+    expect(serialised, 'DECLARED was not printed').toContain('DECLARED')
+    expect(serialised, 'RECEIVED was not printed').toContain('RECEIVED')
+    expect(serialised, 'SHORTAGE was not printed').toContain('SHORTAGE')
+    expect(serialised, 'UNIT was not printed').toContain('UNIT')
+    expect(serialised, 'no line has excess, so EXCESS was printed').not.toContain('EXCESS')
+    expect(serialised).not.toContain('ACCEPTED')
+    expect(serialised).not.toContain('REJECTED')
+    // The declared quantity appears on the item table.
     expect(serialised, 'the declared quantity was not printed').toContain('1000')
-    // Neither does a shortage heading anywhere on the document.
-    expect(serialised).not.toContain('Shortage')
+    // The line is short, so the shortage figure is printed.
+    expect(serialised, 'the shortage figure was not printed').toContain('10')
   })
 
-  it('keeps an outward challan on its single quantity column', () => {
+  it('prints an outward challan with declared before qty', () => {
     const outward = bundle({ document: document({ dc_type: 'outward_customer' }) })
     const serialised = JSON.stringify(buildDcDefinition(outward, company).content)
-    expect(serialised).toContain('Quantity')
-    expect(serialised).not.toContain('Declared')
+    expect(serialised).toContain('DECLARED')
+    expect(serialised).toContain('QTY')
     expect(serialised).not.toContain('Shortage')
     expect(serialised).not.toContain('Inspection')
   })
@@ -213,11 +219,11 @@ describe('Challan document generation', () => {
     const inFooter = JSON.stringify((def.footer as (p: number, pc: number) => unknown)(1, 1))
     const inBody = JSON.stringify(def.content)
     // The three signature columns live once, in the footer.
-    expect(count(inFooter, 'Prepared by'), 'transport details no longer repeat the signature').toBe(1)
-    expect(count(inFooter, 'Authorized by')).toBe(1)
-    expect(count(inFooter, 'Received by')).toBe(1)
+    expect(count(inFooter, 'PREPARED BY'), 'transport details no longer repeat the signature').toBe(1)
+    expect(count(inFooter, 'AUTHORIZED BY')).toBe(1)
+    expect(count(inFooter, 'RECEIVED FROM')).toBe(1)
     // And the body carries none of them.
-    expect(inBody).not.toContain('Prepared by')
+    expect(inBody).not.toContain('PREPARED BY')
     expect(inBody).not.toContain('Dispatched')
     expect(inBody).not.toContain('Packages')
     expect(inBody).not.toContain('Proof of delivery')
@@ -233,9 +239,16 @@ describe('Challan document generation', () => {
   it('includes a prepared-by, authorized-by and receiver acknowledgment block', () => {
     const def = buildDcDefinition(bundle(), company)
     const serialised = JSON.stringify((def.footer as (p: number, pc: number) => unknown)(1, 1))
-    expect(serialised).toContain('Prepared by')
-    expect(serialised).toContain('Authorized by')
-    expect(serialised).toContain('Received by (party)')
+    expect(serialised).toContain('PREPARED BY')
+    expect(serialised).toContain('AUTHORIZED BY')
+    expect(serialised).toContain('RECEIVED FROM')
+  })
+
+  it('shows received by for outward challans', () => {
+    const outward = bundle({ document: document({ dc_type: 'outward_customer', receiver_name: 'Ramesh' }) })
+    const serialised = JSON.stringify((buildDcDefinition(outward, company).footer as (p: number, pc: number) => unknown)(1, 1))
+    expect(serialised).toContain('RECEIVED BY')
+    expect(serialised).toContain('Ramesh')
   })
 
   it('carries transport details onto the document', () => {
@@ -354,6 +367,52 @@ describe('Machining result merging across continuation batches', () => {
     expect(rows[0]!.quantity).toBe(440)
     expect(rows[0]!.finished).toBe(440)
     expect(rows[0]!.remaining).toBe(0)
+  })
+
+  it('shows remaining as qty minus finished across continuation batches', () => {
+    // The outward DC case: 300 qty machined 100 at a time shows 300 qty,
+    // 100 finished and 200 remaining, then 300 qty, 300 finished and 0
+    // remaining once the continuation machines the rest.
+    const rows = mergeMachiningRows([
+      machiningResult({
+        id: 'm-1', source_dc_item_id: 'i-1', operation_date: '2026-10-05',
+        part_number: 'BOLT2145', input_quantity: 300, accepted_output_quantity: 100,
+        machining_rejection_quantity: 0, rework_quantity: 0, scrap_quantity: 0,
+        process_loss_quantity: 0, remaining_quantity: 200,
+      }),
+      machiningResult({
+        id: 'm-2', source_dc_item_id: 'i-1', operation_date: '2026-10-06',
+        part_number: 'BOLT2145', input_quantity: 200, accepted_output_quantity: 200,
+        machining_rejection_quantity: 0, rework_quantity: 0, scrap_quantity: 0,
+        process_loss_quantity: 0, remaining_quantity: 0,
+      }),
+    ], id => (id === 'i-1' ? 1 : null))
+
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.partNumber).toBe('BOLT2145')
+    expect(rows[0]!.quantity).toBe(300)
+    expect(rows[0]!.finished).toBe(300)
+    expect(rows[0]!.remaining).toBe(0)
+  })
+
+  it('shows the line item declared quantity as QTY and remaining as qty minus finished', () => {
+    // The outward DC case from the images: the line is declared at 200, one
+    // batch machines 25. QTY must show the full 200 ordered quantity, not the
+    // 25 the batch has machined so far. Remaining is 200 - 25 = 175.
+    const rows = mergeMachiningRows([
+      machiningResult({
+        id: 'm-1', source_dc_item_id: 'i-1', operation_date: '2026-10-05',
+        part_number: 'DCS5015', input_quantity: 25, accepted_output_quantity: 25,
+        machining_rejection_quantity: 0, rework_quantity: 0, scrap_quantity: 0,
+        process_loss_quantity: 0, remaining_quantity: 0,
+      }),
+    ], id => (id === 'i-1' ? 1 : null), id => (id === 'i-1' ? 200 : null))
+
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.partNumber).toBe('DCS5015')
+    expect(rows[0]!.quantity).toBe(200)
+    expect(rows[0]!.finished).toBe(25)
+    expect(rows[0]!.remaining).toBe(175)
   })
 
   it('keeps a unit-conversion record as its own row, not merged', () => {

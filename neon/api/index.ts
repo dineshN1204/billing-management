@@ -12,6 +12,7 @@ import {
   requireMembership,
   verifyToken,
 } from '../shared/auth'
+import { formatInr, htmlEscape, sendEmail } from '../shared/email'
 
 const BUCKET = 'bill-attachments'
 const MAX_BYTES = 10 * 1024 * 1024
@@ -200,6 +201,110 @@ app.get('/documents/download/:encodedPath', async c => {
   if (record.size_bytes !== null) headers['Content-Length'] = record.size_bytes
 
   return new Response(body, { status: 200, headers })
+})
+
+/**
+ * One email per bill the first time it crosses its payment deadline.
+ *
+ * The browser calls this lazily when the dashboard loads (at most once a day
+ * per organization). The dedicated log (app_private.due_email_log) makes the
+ * actual sending independent of how often the endpoint is hit: a bill is only
+ * emailed once, and a bill that failed to send stays unlogged so the next call
+ * retries it.
+ */
+app.post('/overdue/notify', async c => {
+  const userId = await verifyToken(c.req.raw)
+  const body = (await c.req.json().catch(() => null)) as { organizationId?: unknown } | null
+  const organizationId = typeof body?.organizationId === 'string' ? body.organizationId : ''
+  if (!UUID.test(organizationId)) throw new HttpError(400, 'Invalid organization ID.')
+  await requireMembership(pool, organizationId, userId, { write: false })
+
+  const adminResult = await pool.query<{ email: string }>(
+    `select u.email
+       from public.memberships m
+       join neon_auth.user u on u.id = m.user_id
+      where m.organization_id = $1::uuid
+        and m.role = 'admin'
+        and u.email is not null
+        and btrim(u.email) <> ''
+     group by u.email`,
+    [organizationId],
+  )
+  const admins = adminResult.rows.map(row => row.email)
+  if (admins.length === 0) return c.json({ sent: 0, skipped: 0, recipients: 0 })
+
+  // Same overdue predicate as public.overdue_bills (the browser's RPC), but
+  // written inline: the RPC guards on auth.uid(), which is NULL on a direct
+  // database-pool connection, so it cannot be reused here. Each bill uses its
+  // customer's payment term when one is set, else the organization default.
+  const due = await pool.query<{
+    bill_id: string
+    bill_number: string
+    customer_name: string
+    deadline: string
+    days_overdue: number
+    remaining_amount: string
+  }>(
+    `select b.id as bill_id, b.bill_number, b.customer_name,
+            (b.bill_date + coalesce(c.payment_term_days, o.payment_term_days))::date as deadline,
+            (current_date - (b.bill_date + coalesce(c.payment_term_days, o.payment_term_days))::date)::integer as days_overdue,
+            b.remaining_amount
+       from public.bills b
+       join public.organizations o on o.id = b.organization_id
+       left join public.customers c on c.id = b.customer_id
+      where b.organization_id = $1::uuid
+        and b.deleted_at is null
+        and b.payment_status <> 'paid'
+        and b.remaining_amount > 0
+        and (b.bill_date + coalesce(c.payment_term_days, o.payment_term_days)) < current_date
+        and not exists (
+          select 1 from app_private.due_email_log l
+          where l.organization_id = $1::uuid and l.bill_id = b.id
+        )
+      order by (b.bill_date + coalesce(c.payment_term_days, o.payment_term_days)) asc
+      limit 50`,
+    [organizationId],
+  )
+
+  let sent = 0
+  let skipped = 0
+  for (const bill of due.rows) {
+    let allDelivered = true
+    for (const to of admins) {
+      const ok = await sendEmail({
+        to,
+        subject: `Payment deadline crossed: ${bill.bill_number}`,
+        html: `
+          <div style="font-family:Arial,Helvetica,sans-serif;max-width:520px;margin:0 auto;color:#1f2937">
+            <h2 style="margin:0 0 4px">Payment deadline crossed</h2>
+            <p style="margin:0 0 16px;color:#6b7280">This bill is now past its payment deadline.</p>
+            <table style="border-collapse:collapse;width:100%;font-size:14px">
+              <tr><td style="padding:6px 0;color:#6b7280">Bill number</td><td style="padding:6px 0;font-weight:600">${htmlEscape(bill.bill_number)}</td></tr>
+              <tr><td style="padding:6px 0;color:#6b7280">Customer</td><td style="padding:6px 0;font-weight:600">${htmlEscape(bill.customer_name)}</td></tr>
+              <tr><td style="padding:6px 0;color:#6b7280">Deadline</td><td style="padding:6px 0;font-weight:600">${htmlEscape(bill.deadline)}</td></tr>
+              <tr><td style="padding:6px 0;color:#6b7280">Days overdue</td><td style="padding:6px 0;font-weight:600">${htmlEscape(bill.days_overdue)}</td></tr>
+              <tr><td style="padding:6px 0;color:#6b7280">Amount outstanding</td><td style="padding:6px 0;font-weight:600">${htmlEscape(formatInr(bill.remaining_amount))}</td></tr>
+            </table>
+            <p style="margin:20px 0 0;font-size:13px;color:#9ca3af">Open the Outstanding report in billbook to follow up on this payment.</p>
+          </div>
+        `,
+      })
+      if (!ok) allDelivered = false
+    }
+    if (allDelivered) {
+      await pool.query(
+        `insert into app_private.due_email_log (organization_id, bill_id)
+         values ($1::uuid, $2::uuid)
+         on conflict do nothing`,
+        [organizationId, bill.bill_id],
+      )
+      sent += 1
+    } else {
+      skipped += 1
+    }
+  }
+
+  return c.json({ sent, skipped, recipients: admins.length })
 })
 
 app.notFound(c => c.json({ error: 'Not found.' }, 404))

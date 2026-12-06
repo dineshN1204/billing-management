@@ -17,9 +17,11 @@
  *   INV-99                a number from outside: no serial and no series
  */
 
-const FINANCIAL_YEAR = /^\d{4}-\d{2}$/
+// A financial year may be written in full (2026-27) or short (26-27). The
+// app now generates the short form, but both are recognised so old and new
+// documents keep interoperating.
+const FINANCIAL_YEAR = /^\d{2}(\d{2})?-\d{2}$/
 const SERIAL = /^\d+(-\d+)?$/
-const SERIES = /^\d{4}-\d{2}\/\d+(-\d+)?$/
 
 /**
  * The serial of a number: the last segment, when it is a number and the
@@ -47,13 +49,14 @@ export function numberSerial(value: string | null | undefined): string | null {
 /**
  * Whether a number is one of ours.
  *
- * A series number is a financial year and a serial, and nothing else. The old
- * bill numbering - KI/2026-27/0031 - carries a prefix and a segment, and is
- * not one of ours: it names no series, so it never competes for a serial.
+ * A number is one of ours when the last two segments are a financial year and
+ * a serial, whatever sits in front of them. That is what makes the bill
+ * KI/INV/2026-27/0020, the challan KI/OUT-C/2026-27/0020 and the series bill
+ * 2026-27/0020 the same serial in the same year. A number that holds no serial
+ * - INV-99 - is a number from outside, taken as typed.
  */
 export function isSeriesNumber(value: string | null | undefined): boolean {
-  if (typeof value !== 'string') return false
-  return SERIES.test(value.trim())
+  return numberSerial(value) !== null
 }
 
 /**
@@ -63,11 +66,22 @@ export function isSeriesNumber(value: string | null | undefined): boolean {
  * so the number and the financial year printed beside it on the invoice can
  * never disagree. In the ordinary case - a bill raised in the same financial
  * year as the outward challan - the two are the same anyway.
+ *
+ * The number is wrapped in the workspace's bill settings when they are given
+ * (prefix/segment/financial-year/serial); without them it falls back to the
+ * plain financial-year/serial form.
  */
-export function billNumberForChallan(dcNumber: string | null | undefined, financialYear: string): string | null {
+export function billNumberForChallan(
+  dcNumber: string | null | undefined,
+  financialYear: string,
+  settings?: { prefix?: string; segment?: string },
+): string | null {
   const serial = numberSerial(dcNumber)
   if (!serial) return null
   if (!FINANCIAL_YEAR.test(financialYear.trim())) return null
+  if (settings?.prefix && settings.segment) {
+    return `${settings.prefix}/${settings.segment}/${financialYear.trim()}/${serial}`
+  }
   return `${financialYear.trim()}/${serial}`
 }
 

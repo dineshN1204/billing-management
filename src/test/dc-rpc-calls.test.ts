@@ -87,6 +87,31 @@ describe('DC write calls', () => {
     await dcApi.dashboard(ORG)
     expect(rpc.mock.calls[0]?.[1]).toEqual({ p_org: ORG })
   })
+
+  it('peeks the next DC number without wrapping it in a payload', async () => {
+    // The mock's data column is typed null because the default read resolves to
+    // null; this case supplies a real number so the unwrap is asserted.
+    rpc.mockResolvedValueOnce({ data: 'KI/IN/26-27/0021', error: null } as unknown as Awaited<ReturnType<typeof rpc>>)
+    const next = await dcApi.nextDcNumber(ORG, 'inward', '2026-07-01')
+    expect(rpc.mock.calls[0]?.[0]).toBe('dc_next_number')
+    expect(rpc.mock.calls[0]?.[1]).toEqual({
+      p_org: ORG,
+      p_dc_type: 'inward',
+      p_date: '2026-07-01',
+      p_reference_inward_dc_id: null,
+    })
+    expect(next).toBe('KI/IN/26-27/0021')
+  })
+
+  it('asks for the mirrored outward number when a reference inward challan is named', async () => {
+    await dcApi.nextDcNumber(ORG, 'outward_customer', '2026-07-01', 'inward-1')
+    expect(rpc.mock.calls[0]?.[1]).toEqual({
+      p_org: ORG,
+      p_dc_type: 'outward_customer',
+      p_date: '2026-07-01',
+      p_reference_inward_dc_id: 'inward-1',
+    })
+  })
 })
 
 /**

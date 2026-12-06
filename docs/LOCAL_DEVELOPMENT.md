@@ -271,8 +271,8 @@ or run the frontend against the production trio. See "Branch alignment" in
 section 2.
 
 The frontend now retries once on a `401` after forcing a session refresh
-(`backendRequest` in `src/lib/db.ts`), so a lapsed 15-minute access token
-self-heals instead of showing "the request could not be completed". If the
+(`backendRequest` in `src/lib/db.ts`), so a lapsed access token self-heals
+instead of showing "the request could not be completed". If the
 refresh fails, the error names "Sign in to continue." and the UI shows
 "Your session has expired. Sign in again to continue." rather than the generic
 fallback.

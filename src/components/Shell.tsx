@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
-  BarChart3, BookOpen, Boxes, ChartNoAxesCombined, ClipboardCheck, FileText, LayoutDashboard,
-  LogOut, Menu, Package, Printer, Receipt, ScanLine, Search, Settings, Truck, Undo2, Users, X,
+  BarChart3, BookOpen, Boxes, ChartNoAxesCombined, FileText, LayoutDashboard,
+  LogOut, Menu, Package, ScanLine, Search, Settings, Truck, Users, X,
 } from 'lucide-react'
 import { GlobalSearch } from './GlobalSearch'
 import { PageErrorBoundary } from './PageErrorBoundary'
@@ -27,6 +27,7 @@ const BILLING_NAV = [
   { to: '/import', label: 'Import', icon: Package },
   { to: '/exports', label: 'Exports', icon: FileText },
   { to: '/audit-log', label: 'Audit log', icon: Settings },
+  { to: '/bills/settings', label: 'Bill settings', icon: Settings },
   { to: '/settings', label: 'Company settings', icon: Settings },
 ]
 
@@ -36,11 +37,6 @@ const DC_NAV = [
   { to: '/dc/outward', label: 'Outward DC', icon: Truck },
   { to: '/dc/all', label: 'All challans', icon: Boxes },
   { to: '/dc/search', label: 'Find a challan', icon: Search },
-  { to: '/dc/ledger', label: 'Customer material ledger', icon: BookOpen },
-  { to: '/dc/inspection', label: 'Material inspection', icon: ClipboardCheck },
-  { to: '/dc/rejections', label: 'Rejection management', icon: Undo2 },
-  { to: '/dc/pending', label: 'Pending quantities', icon: Receipt },
-  { to: '/dc/movements', label: 'Dispatch and receipt', icon: Printer },
   { to: '/dc/reports', label: 'Reports', icon: BarChart3 },
   { to: '/dc/settings', label: 'Challan settings', icon: Settings },
   // The company details live in the billing module's settings screen, and the

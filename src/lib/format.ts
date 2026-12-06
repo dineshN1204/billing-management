@@ -1,14 +1,94 @@
+import Decimal from 'decimal.js'
+
 export function financialYear(date: string): string {
   const [year, month, day] = date.split('-').map(Number)
   if (!year || !month || !day || !Number.isFinite(Date.parse(`${date}T00:00:00Z`))) return '—'
   const start = month < 4 ? year - 1 : year
-  return `${start}-${String((start + 1) % 100).padStart(2, '0')}`
+  return `${String(start % 100).padStart(2, '0')}-${String((start + 1) % 100).padStart(2, '0')}`
 }
 
 export function today(): string {
   const date = new Date()
   const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000)
   return local.toISOString().slice(0, 10)
+}
+
+/** Pads a date part to its canonical width (`2026-04-01`). */
+const isoParts = (year: number, month: number, day: number) =>
+  `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+
+/**
+ * The first day (1 April) of the Indian financial year that contains `iso`
+ * (default: today). The Reports page uses it for the "This financial year"
+ * preset, so the April boundary lives in one place instead of a page-local copy.
+ */
+export function financialYearStart(iso: string = today()): string {
+  const sliced = iso.slice(0, 10)
+  const year = Number(sliced.slice(0, 4))
+  const month = Number(sliced.slice(5, 7))
+  const day = Number(sliced.slice(8, 10))
+  if (!year || !month || !day || !Number.isFinite(Date.parse(`${sliced}T00:00:00Z`))) return ''
+  const start = month < 4 ? year - 1 : year
+  return isoParts(start, 4, 1)
+}
+
+/** The selectable period presets on the Reports page. */
+export type ReportPeriodPreset = 'fy' | 'month' | 'last_7' | 'last_15' | 'last_30'
+/** A preset, or `custom` to leave the From/To dates exactly as typed. */
+export type ReportPeriod = ReportPeriodPreset | 'custom'
+
+/** January..December, indexed 1..12, the labels for the month picker. */
+export const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+] as const
+
+/**
+ * The inclusive [start, end] date range covered by calendar month `yyyyMM`
+ * (e.g. `2026-11` -> `2026-11-01` .. `2026-11-30`).
+ * Returns null for a value that is not a valid `YYYY-MM`.
+ */
+export function monthBounds(yyyyMM: string): { start: string; end: string } | null {
+  const m = yyyyMM.match(/^(\d{4})-(\d{2})$/)
+  if (!m) return null
+  const year = Number(m[1])
+  const month = Number(m[2])
+  if (month < 1 || month > 12) return null
+  const end = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  return { start: isoParts(year, month, 1), end: isoParts(year, month, end) }
+}
+
+/**
+ * The inclusive [start, end] date range a period preset covers, as ISO
+ * `YYYY-MM-DD` strings. `end` is `todayIso` and the report RPC is inclusive on
+ * both ends, so "Last 7 days" spans exactly seven calendar days (today plus the
+ * six before it).
+ *
+ * Dates are built with `Date.UTC` and read back with the UTC getters, matching
+ * `parseDateInput`, so a browser's timezone offset cannot shift a month or day
+ * boundary by one.
+ */
+export function reportPeriodRange(period: ReportPeriodPreset, todayIso: string = today()): { start: string; end: string } {
+  const end = todayIso.slice(0, 10)
+  const year = Number(end.slice(0, 4))
+  const month = Number(end.slice(5, 7))
+  const day = Number(end.slice(8, 10))
+
+  switch (period) {
+    case 'last_7':
+    case 'last_15':
+    case 'last_30': {
+      const span = period === 'last_7' ? 7 : period === 'last_15' ? 15 : 30
+      const from = new Date(Date.UTC(year, month - 1, day) - (span - 1) * 86400000)
+      return {
+        start: isoParts(from.getUTCFullYear(), from.getUTCMonth() + 1, from.getUTCDate()),
+        end,
+      }
+    }
+    case 'fy':
+    default:
+      return { start: financialYearStart(end), end }
+  }
 }
 
 /**
@@ -52,8 +132,70 @@ export const plainAmount = (value: number | null | undefined) =>
   new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
     .format(Number.isFinite(value) ? Number(value) : 0)
 
-export const displayDate = (value: string) =>
-  new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${value.slice(0, 10)}T00:00:00Z`))
+/**
+ * Formats a monetary amount rounded to whole rupees using round-half-up.
+ * Amounts whose decimal fraction is >= 0.5 round up (e.g. 50,863.50 → 50,864),
+ * amounts below 0.5 round down (e.g. 503.4 → 503).
+ * Returns the integer as a string with Indian digit grouping.
+ */
+export const rupeeDisplay = (value: number | null | undefined): string => {
+  const n = Number.isFinite(value) ? (value as number) : 0
+  const rounded = new Decimal(n).toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+  return rounded.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+const DATE_INPUT_RE = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/
+
+/**
+ * The DD/MM/YYYY text shown in a date field. Takes the ISO `YYYY-MM-DD` the
+ * app stores everywhere and renders it the way an Indian spreadsheet and this
+ * business write dates. Anything that is not a `YYYY-MM-DD` is left as ''.
+ */
+export const formatDateInput = (value: string): string => {
+  const m = String(value ?? '').slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!m) return ''
+  return `${m[3]}/${m[2]}/${m[1]}`
+}
+
+/**
+ * Reads a date typed as `DD/MM/YYYY` (or `DD-MM-YYYY`) and returns the ISO
+ * `YYYY-MM-DD` the app stores. A partial, malformed or impossible date returns
+ * null so the caller can leave the stored value untouched.
+ */
+export const parseDateInput = (text: string): string | null => {
+  const m = String(text ?? '').trim().match(DATE_INPUT_RE)
+  if (!m) return null
+  const day = Number(m[1])
+  const month = Number(m[2])
+  const year = Number(m[3])
+  if (day < 1 || month < 1 || month > 12 || year < 1) return null
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  if (day > daysInMonth) return null
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+export const displayDate = (value: string) => formatDateInput(value)
+
+/**
+ * A timestamp rendered as `DD/MM/YYYY, HH:MM` in the viewer's local time.
+ *
+ * Used for "at" moments — dispatched at, delivered at, moved at, inspected at —
+ * where the clock time matters but the format must still read as this
+ * business's day-first dates. `new Date(...).toLocaleString('en-IN')` was the
+ * old path: its padding and separators come from the runtime's ICU data, so the
+ * same value can render differently across machines and browsers. This helper
+ * pins the exact shape and returns '' for something that is not a real date.
+ */
+export const displayDateTime = (value: string): string => {
+  if (!value) return ''
+  const d = new Date(value)
+  if (!Number.isFinite(d.getTime())) return ''
+  const day = String(d.getDate()).padStart(2, '0')
+  const month = String(d.getMonth() + 1).padStart(2, '0')
+  const hour = String(d.getHours()).padStart(2, '0')
+  const minute = String(d.getMinutes()).padStart(2, '0')
+  return `${day}/${month}/${d.getFullYear()}, ${hour}:${minute}`
+}
 
 export function normalizeGstin(value: string): string {
   return value.toUpperCase().replace(/[^A-Z0-9]/g, '')

@@ -162,6 +162,9 @@ const OTHER_ORG = '22222222-2222-4222-8222-222222222222'
 // so the outward-mirror serial assertions run from a clean serial space instead
 // of the accumulated counters of the shared ORG.
 const JOB_ORG = '44444444-4444-4444-8444-444444444444'
+// A third dedicated organization for the typed-number cases, so their sequence
+// assertions start from a clean counter instead of the shared ORG's.
+const NUM_ORG = '55555555-5555-4555-8555-555555555555'
 
 // The event tables (inspections, movements, machining results) are append-only
 // by design and their trigger refuses deletes even from the owner, so leftovers
@@ -171,31 +174,31 @@ async function clearFixture() {
   await q(`alter table public.dc_inspections disable trigger dc_inspections_append_only`)
   await q(`alter table public.dc_movements disable trigger dc_movements_append_only`)
   await q(`alter table public.dc_machining_results disable trigger dc_machining_results_append_only`)
-  await q('delete from public.dc_inspections where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
-  await q('delete from public.dc_movements where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
-  await q('delete from public.dc_machining_results where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
+  await q('delete from public.dc_inspections where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  await q('delete from public.dc_movements where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  await q('delete from public.dc_machining_results where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
   await q(`alter table public.dc_inspections enable trigger dc_inspections_append_only`)
   await q(`alter table public.dc_movements enable trigger dc_movements_append_only`)
   await q(`alter table public.dc_machining_results enable trigger dc_machining_results_append_only`)
 
-  await q('delete from public.dc_rejections where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
-  await q('delete from public.dc_documents where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
+  await q('delete from public.dc_rejections where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  await q('delete from public.dc_documents where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
   // The billing regression case creates a real bill against the fixture
   // customer; it has to go before the customer row can.
-  await q('delete from public.bill_items where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
-  await q('delete from public.bills where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
-  await q('delete from public.production_orders where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
-  await q('delete from public.job_work_orders where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
-  await q('delete from public.customers where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
+  await q('delete from public.bill_items where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  await q('delete from public.bills where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  await q('delete from public.production_orders where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  await q('delete from public.job_work_orders where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  await q('delete from public.customers where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
   // Organizations are deleted rather than their memberships: the last-admin
   // trigger fires on membership changes and refuses to leave an organization
   // without one, which would make a plain cleanup impossible.
-  await q('delete from public.organizations where id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG]])
+  await q('delete from public.organizations where id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
 }
 
 await clearFixture()
-await q(`insert into public.organizations (id, name) values ($1, 'DC Test Org'), ($2, 'Other Org')`, [ORG, OTHER_ORG])
-await q(`insert into public.memberships (organization_id, user_id, role) values ($1, $2, 'admin')`, [ORG, UID])
+await q(`insert into public.organizations (id, name) values ($1, 'DC Test Org'), ($2, 'Other Org'), ($3, 'Number Org')`, [ORG, OTHER_ORG, NUM_ORG])
+await q(`insert into public.memberships (organization_id, user_id, role) values ($1, $2, 'admin'), ($3, $2, 'admin')`, [ORG, UID, NUM_ORG])
 
 // A second, distinct admin keeps the last-admin guard satisfied when 19b
 // demotes UID to viewer. Created here, before impersonation, because the
@@ -210,14 +213,16 @@ await q(
      ($1, 'Customer A', '33AAAAA0001BCZ1', 'customer', '9876500011', 'a@example.com', '1 Test Street', 'Coimbatore', 'Tamil Nadu', '641001', '33'),
      ($1, 'Customer B', '33BBBBB0002CDZ2', 'customer', null, null, null, null, null, null, null),
      ($1, 'Vendor Machining', null, 'vendor', '9876500022', 'vendor@example.com', '2 Vendor Road', 'Chennai', 'Tamil Nadu', '600001', '33'),
-     ($2, 'Foreign Customer', '33CCCCC0003EFZ3', 'customer', null, null, null, null, null, null, null)`,
-  [ORG, OTHER_ORG],
+     ($2, 'Foreign Customer', '33CCCCC0003EFZ3', 'customer', null, null, null, null, null, null, null),
+     ($3, 'Number Customer', '33DDDDD0004EFZ4', 'customer', null, null, null, null, null, null, null)`,
+  [ORG, OTHER_ORG, NUM_ORG],
 )
 
 const customerId = (await q(`select id from public.customers where organization_id = $1 and name = 'Customer A'`, [ORG])).rows[0].id
 const customerBId = (await q(`select id from public.customers where organization_id = $1 and name = 'Customer B'`, [ORG])).rows[0].id
 const vendorId = (await q(`select id from public.customers where organization_id = $1 and name = 'Vendor Machining'`, [ORG])).rows[0].id
 const foreignId = (await q(`select id from public.customers where organization_id = $1`, [OTHER_ORG])).rows[0].id
+const numCustomerId = (await q(`select id from public.customers where organization_id = $1 and name = 'Number Customer'`, [NUM_ORG])).rows[0].id
 assert(foreignId && foreignId !== customerId, 'the other organization must hold its own party')
 
 async function impersonate() {
@@ -292,7 +297,7 @@ await test('1. creates an inward delivery challan with an internal number', asyn
   inwardItem = result.items[0].id
   assert(inward.dc_type === 'inward', 'document type should be inward')
   assert(inward.status === 'issued', 'a finalized document is issued, not draft')
-  assert(/^KI\/IN\/\d{4}-\d{2}\/\d{4}$/.test(inward.dc_number), `unexpected number format: ${inward.dc_number}`)
+  assert(/^KI\/IN\/\d{2}-\d{2}\/\d{4}$/.test(inward.dc_number), `unexpected number format: ${inward.dc_number}`)
   assert(inward.external_dc_number === 'EXT-DC-9001', 'the external challan number must be kept separately')
   assert(inward.party_gstin === '33AAAAA0001BCZ1', 'the party GSTIN should be snapshotted from the customer record')
   assert(inward.finalized_at !== null, 'a finalized document records who finalized it and when')
@@ -305,7 +310,7 @@ await test('3. creates an outward customer challan for finished goods', async ()
     items: [{ part_number: 'KI-101', unit: 'NOS', declared_qty: 400, supply_source: 'finished_stock' }],
   })
   assert(result.document.dc_type === 'outward_customer', 'document type should be outward_customer')
-  assert(/^KI\/OUT-C\//.test(result.document.dc_number), 'outward customer uses its own number series')
+  assert(/^KI\/OUT\//.test(result.document.dc_number), 'outward customer uses its own number series')
 })
 
 await test('4. finds parties by name and by GSTIN inside the organization only', async () => {
@@ -867,6 +872,50 @@ await test('12d. accepts a unit-converting process without forcing the universal
   assertEqual(num(result.input_quantity), 250, 'weight in, pieces out, recorded as such')
 })
 
+// The single-line RPC must mirror the batch RPC: input may not exceed the
+// material still left on the inward source. A result that reconciles
+// internally (input = finished + remaining) but takes more than was accepted
+// must still be refused.
+await test('12h. the single-line RPC refuses input beyond what the inward source accepted', async () => {
+  // Inward material: 100 accepted, nothing machined yet.
+  const created = await saveInward({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-12-01', finalize: true,
+    items: [{ part_number: 'KI-BAT3', unit: 'NOS', declared_qty: 100, supply_source: 'customer_material' }],
+  })
+  const inward = created.document
+  const inwardItem = created.items[0].id
+  await receive({
+    organization_id: ORG, dc_id: inward.id,
+    lines: [{ dc_item_id: inwardItem, received_qty: 100, inspection_required: true }],
+  })
+  await inspect({
+    organization_id: ORG, dc_id: inward.id,
+    lines: [{ dc_item_id: inwardItem, accepted_qty: 100, pending_qty: 0 }],
+  })
+
+  // An outward line draws on that inward line.
+  const outward = await saveCustomer({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-12-02', finalize: true,
+    items: [{ part_number: 'KI-BAT3', unit: 'NOS', declared_qty: 100, supply_source: 'customer_material', source_inward_item_id: inwardItem }],
+  })
+  const outwardItem = outward.items[0].id
+
+  // input 150 reconciles internally (100 finished + 50 remaining) but exceeds
+  // the 100 the inward line accepted, so it must be refused.
+  await assertRejects(
+    () => machining({
+      organization_id: ORG, party_id: customerId,
+      source_dc_id: outward.document.id, source_dc_item_id: outwardItem,
+      material_owner_id: customerId,
+      part_number: 'KI-BAT3', operation: 'CNC Turning', operation_date: '2026-12-02',
+      input_quantity: 150, input_unit: 'NOS',
+      accepted_output_quantity: 100, output_unit: 'NOS', remaining_quantity: 50,
+    }),
+    'LINE_ALREADY_COMPLETE',
+    'input greater than the material left on the inward source must be refused',
+  )
+})
+
 // ---------------------------------------------------------------------------
 // 12e-12f. The batch completeness gate (record_machining_batch)
 //
@@ -1264,31 +1313,46 @@ await test('14d6. refuses to count the same quantity as delivered twice', async 
   )
 })
 
-await test('14d7. requires a proof of delivery reference to close the challan', async () => {
+await test('14d7. does not require a proof of delivery reference to close the challan', async () => {
   const { dc, item } = await dispatchedChallan(400, 400)
-  await assertRejects(
-    () => confirmDelivery({
-      organization_id: ORG, dc_id: dc.id, delivered: false,
-      lines: [{ dc_item_id: item, delivered_qty: 400 }],
-    }),
-    'proof_of_delivery_ref',
-    'delivering the whole challan without a POD must be refused',
-  )
+  const result = await confirmDelivery({
+    organization_id: ORG, dc_id: dc.id,
+    lines: [{ dc_item_id: item, delivered_qty: 400 }],
+  })
+  assertEqual(result.document.status, 'delivered', 'closing without a POD is allowed')
+  assertEqual(result.document.proof_of_delivery_ref, null, 'no POD was stored')
 })
 
-await test('14d8. refuses a delivery on a challan that was never dispatched', async () => {
-  const created = await saveCustomer({
+await test('14d8. delivers a job-work challan straight from issued, no dispatch step', async () => {
+  // Every outward DC - including job-work DCs linked to an inward line - may be
+  // delivered straight from 'issued'. Confirming delivery is the goods-out step:
+  // it writes both qty_dispatched and qty_delivered and consumes the inward
+  // line's remaining balance.
+  const inward = await saveInward({
     organization_id: ORG, party_id: customerId, dc_date: '2026-10-09', finalize: true,
-    items: [{ part_number: DELIVERY_PART, unit: 'NOS', declared_qty: 50, supply_source: 'finished_stock' }],
+    items: [{ part_number: 'KI-JOB8', unit: 'NOS', declared_qty: 50, supply_source: 'customer_material' }],
   })
-  await assertRejects(
-    () => confirmDelivery({
-      organization_id: ORG, dc_id: created.document.id, proof_of_delivery_ref: 'POD/X',
-      lines: [{ dc_item_id: created.items[0].id, delivered_qty: 50 }],
-    }),
-    'NOT_DISPATCHED',
-    'nothing can arrive before it has left',
-  )
+  await receive({
+    organization_id: ORG, dc_id: inward.document.id,
+    lines: [{ dc_item_id: inward.items[0].id, received_qty: 50, inspection_required: true }],
+  })
+  await inspect({
+    organization_id: ORG, dc_id: inward.document.id,
+    lines: [{ dc_item_id: inward.items[0].id, accepted_qty: 50 }],
+  })
+  const created = await saveCustomer({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-10-09',
+    delivery_purpose: 'finished_goods', finalize: true,
+    items: [{ part_number: 'KI-JOB8', unit: 'NOS', declared_qty: 50, supply_source: 'customer_material', source_inward_item_id: inward.items[0].id }],
+  })
+  assertEqual(created.document.status, 'dispatched', 'the job-work DC is dispatched on creation')
+  const result = await confirmDelivery({
+    organization_id: ORG, dc_id: created.document.id,
+    lines: [{ dc_item_id: created.items[0].id, delivered_qty: 50 }],
+  })
+  assertEqual(result.document.status, 'delivered', 'the job-work DC closes as delivered')
+  assertEqual(num(result.items[0].qty_dispatched), 50, 'delivery moves stock out on the line')
+  assertEqual(num(result.items[0].qty_delivered), 50, 'and records the acknowledgement')
 })
 
 await test('14d9. refuses a delivery on an inward challan', async () => {
@@ -1434,6 +1498,107 @@ await test('14d14. re-dispatch still respects the inward line balance', async ()
   )
 })
 
+// ---------------------------------------------------------------------------
+// Simple outward DCs: confirm delivery is the goods-out step, straight from
+// 'issued' - no machining, no dispatch.
+//
+// A simple DC has no lines linked to an inward challan, so there is nothing
+// to machine. Confirm delivery ships the finished stock and records the
+// customer's acknowledgement in one step, writing both qty_dispatched and
+// qty_delivered.
+// ---------------------------------------------------------------------------
+
+// Finished stock for the simple-DC cases, kept on its own part so the
+// finished-stock balance is predictable whatever the job-work cases drew down.
+const SIMPLE_PART = 'KI-SIMPLE'
+const simpleStock = await saveInward({
+  organization_id: ORG, party_id: customerId, dc_date: '2026-10-10', finalize: true,
+  items: [{ part_number: SIMPLE_PART, unit: 'NOS', declared_qty: 2000, supply_source: 'finished_stock' }],
+})
+await receive({
+  organization_id: ORG, dc_id: simpleStock.document.id,
+  lines: [{ dc_item_id: simpleStock.items[0].id, received_qty: 2000, inspection_required: true }],
+})
+await inspect({
+  organization_id: ORG, dc_id: simpleStock.document.id,
+  lines: [{ dc_item_id: simpleStock.items[0].id, accepted_qty: 2000 }],
+})
+
+const simpleBalanceFor = () => rpc('dc_available_balance', ORG, customerId, SIMPLE_PART, 'finished_stock')
+
+/** A fresh, finalized simple outward DC of `declared` finished stock. */
+async function simpleChallan(declared) {
+  const created = await saveCustomer({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-10-11',
+    delivery_purpose: 'finished_goods', finalize: true,
+    items: [{ part_number: SIMPLE_PART, unit: 'NOS', declared_qty: declared, supply_source: 'finished_stock' }],
+  })
+  return { dc: created.document, item: created.items[0].id }
+}
+
+await test('14e1. a simple outward DC is delivered straight from created, no dispatch step', async () => {
+  const { dc, item } = await simpleChallan(100)
+  assertEqual(dc.status, 'partially_delivered', 'a simple DC with REM > 0 is partially_delivered when finalized')
+  const before = num(await simpleBalanceFor())
+  const result = await confirmDelivery({
+    organization_id: ORG, dc_id: dc.id, proof_of_delivery_ref: 'POD/SIMPLE-1',
+    receiver_name: 'Balaji', delivered: true,
+    lines: [{ dc_item_id: item, delivered_qty: 100 }],
+  })
+  assertEqual(num(result.items[0].qty_dispatched), 100, 'delivery records the goods-out quantity')
+  assertEqual(num(result.items[0].qty_delivered), 100, 'and the same quantity as delivered')
+  assertEqual(result.document.status, 'delivered', 'the challan closes as delivered')
+  assertEqual(num(await simpleBalanceFor()), before - 100, 'the finished-stock balance moved once by the delivered quantity')
+})
+
+await test('14e2. a simple outward DC can be part-delivered', async () => {
+  const { dc, item } = await simpleChallan(100)
+  const result = await confirmDelivery({
+    organization_id: ORG, dc_id: dc.id, delivered: false,
+    proof_of_delivery_ref: 'POD/SIMPLE-PART',
+    lines: [{ dc_item_id: item, delivered_qty: 40 }],
+  })
+  assertEqual(num(result.items[0].qty_delivered), 40, 'the part-delivery is recorded')
+  assertEqual(result.document.status, 'partially_delivered', 'part-delivery leaves the challan open')
+})
+
+await test('14e3. a simple DC refuses delivery beyond what is left on the line', async () => {
+  const { dc, item } = await simpleChallan(100)
+  await assertRejects(
+    () => confirmDelivery({
+      organization_id: ORG, dc_id: dc.id, proof_of_delivery_ref: 'POD/SIMPLE-OVER',
+      lines: [{ dc_item_id: item, delivered_qty: 101 }],
+    }),
+    'QUANTITY_EXCEEDED',
+    'cannot deliver more than the declared quantity'
+  )
+})
+
+await test('14e4. a simple DC refuses delivery beyond the finished-stock balance', async () => {
+  const before = num(await simpleBalanceFor())
+  const { dc, item } = await simpleChallan(100)
+  await assertRejects(
+    () => confirmDelivery({
+      organization_id: ORG, dc_id: dc.id, proof_of_delivery_ref: 'POD/SIMPLE-BALANCE',
+      lines: [{ dc_item_id: item, delivered_qty: before + 1 }],
+    }),
+    'QUANTITY_EXCEEDED',
+    'the finished-stock balance guard applies on delivery'
+  )
+})
+
+await test('14e5. a simple DC closing delivery requires a proof of delivery reference', async () => {
+  const { dc, item } = await simpleChallan(100)
+  await assertRejects(
+    () => confirmDelivery({
+      organization_id: ORG, dc_id: dc.id, delivered: true,
+      lines: [{ dc_item_id: item, delivered_qty: 100 }],
+    }),
+    'VALIDATION_ERROR',
+    'a POD reference is required to close the challan'
+  )
+})
+
 // Concurrency is tested in its own phase at the end of the file, because it
 // needs committed data that separate connections can see.
 
@@ -1565,24 +1730,23 @@ await test('16f. machines the accepted quantity, and the rejection comes off the
   //
   // 90 accepted in, 5 rejected in machining, 85 finished. That is the whole
   // point of the arithmetic the dispatch cap depends on.
-  await machining({
-    organization_id: ORG, party_id: customerId,
-    source_dc_id: linkedOutward.id, source_dc_item_id: linkedOutwardItems[0].id,
-    material_owner_id: customerId,
-    part_number: 'KI-201', operation: 'CNC Turning', operation_date: '2026-10-09',
-    input_quantity: 90, input_unit: 'NOS',
-    accepted_output_quantity: 85, output_unit: 'NOS',
-    machining_rejection_quantity: 5,
-  })
-  await machining({
-    organization_id: ORG, party_id: customerId,
-    source_dc_id: linkedOutward.id, source_dc_item_id: linkedOutwardItems[1].id,
-    material_owner_id: customerId,
-    part_number: 'KI-202', operation: 'CNC Turning', operation_date: '2026-10-09',
-    input_quantity: 100, input_unit: 'NOS',
-    accepted_output_quantity: 88, output_unit: 'NOS',
-    machining_rejection_quantity: 5, rework_quantity: 4, scrap_quantity: 2, process_loss_quantity: 1,
-    loss_reason: 'Handling', loss_approved_by: '33333333-3333-4333-8333-333333333333',
+  // Both lines are machined in one batch: the completeness gate (0055) refuses
+  // a record that covers only some of the outward DC's job-work lines.
+  await machiningBatch({
+    organization_id: ORG, dc_id: linkedOutward.id,
+    lines: [
+      { dc_item_id: linkedOutwardItems[0].id, party_id: customerId, material_owner_id: customerId,
+        part_number: 'KI-201', operation: 'CNC Turning', operation_date: '2026-10-09',
+        input_quantity: 90, input_unit: 'NOS', output_unit: 'NOS',
+        accepted_output_quantity: 85, remaining_quantity: 0,
+        machining_rejection_quantity: 5 },
+      { dc_item_id: linkedOutwardItems[1].id, party_id: customerId, material_owner_id: customerId,
+        part_number: 'KI-202', operation: 'CNC Turning', operation_date: '2026-10-09',
+        input_quantity: 100, input_unit: 'NOS', output_unit: 'NOS',
+        accepted_output_quantity: 88, remaining_quantity: 0,
+        machining_rejection_quantity: 5, rework_quantity: 4, scrap_quantity: 2, process_loss_quantity: 1,
+        loss_reason: 'Handling', loss_approved_by: '33333333-3333-4333-8333-333333333333' },
+    ],
   })
   assertEqual(num(await rpc('dc_inward_line_availability', ORG, linkedInwardItems[0].id)), 85,
     'only what came out finished can go back: the five the process spoiled cannot')
@@ -1864,6 +2028,181 @@ await test('21i. a customer DC number finds the bill that pays for its challan',
     'the number printed on the customer\'s own challan reaches the bill through the link')
 })
 
+await test('21j. the outward picker carries the inward line\'s description, and it survives onto an outward line', async () => {
+  // The outward picker shows the product name of each inward line (resolved from
+  // the line's own description, else the catalog product name, else the part
+  // number), and a line added from it carries that description onto the outward
+  // challan so the PDF and the bill print it rather than a blank or a part number.
+  const created = await saveInward({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-11-10', finalize: true,
+    items: [
+      { part_number: 'KI-901', unit: 'NOS', declared_qty: 100, supply_source: 'customer_material',
+        customer_dc_number: 'CUST-4600', description: 'Bearing housing, 220mm' },
+    ],
+  })
+  const item = created.items[0]
+  await rpc('record_inward_receipt', {
+    organization_id: ORG, dc_id: created.document.id,
+    lines: [{ dc_item_id: item.id, received_qty: 100, shortage_qty: 0, excess_qty: 0, damaged_qty: 0 }],
+  })
+  await rpc('record_material_inspection', {
+    organization_id: ORG, dc_id: created.document.id,
+    lines: [{ dc_item_id: item.id, accepted_qty: 100, rejected_qty: 0, pending_qty: 0 }],
+  })
+
+  const rows = await rpcRows('dc_inward_lines', ['::uuid', '::uuid', '::text'], ORG, customerId, null)
+  const line = rows.find(r => r.item_id === item.id)
+  assert(line, 'the inward line with material left is offered')
+  assertEqual(line.description, 'Bearing housing, 220mm',
+    'the picker resolves the description the inward line was saved with')
+
+  // The outward line built from it carries the description, exactly as the
+  // frontend's addFromSource does.
+  const outward = await saveCustomer({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-11-11', finalize: true,
+    items: [{ part_number: 'KI-901', unit: 'NOS', declared_qty: 100, supply_source: 'customer_material',
+      source_inward_item_id: item.id, customer_dc_number: 'CUST-4600', description: line.description }],
+  })
+  assertEqual(outward.items[0].description, 'Bearing housing, 220mm',
+    'the outward line keeps the product description so the PDF and the bill print it')
+})
+
+// ---------------------------------------------------------------------------
+// 21k-n. Linked bills count as billed (0073/0074)
+//
+// "Already billed" on a challan line is the sum of its line-level links
+// (bill_dc_line_links). Linking a bill establishes those links, and the bill
+// list then reports the remainder. This is the real case where a challan with
+// totals 200/350/400 had linked bills of 50/100/150 and the billable remainder
+// (150/250/250) was what had to stay available.
+// ---------------------------------------------------------------------------
+
+group('Linked bills consume challan availability')
+
+let reconBill = null
+let reconOutward = null
+
+await test('21k. a fresh challan reports full availability before any link', async () => {
+  const inward = await saveInward({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-12-15', finalize: true,
+    items: [
+      { part_number: 'KI-RECON-01', unit: 'NOS', declared_qty: 100, supply_source: 'customer_material' },
+      { part_number: 'KI-RECON-02', unit: 'NOS', declared_qty: 100, supply_source: 'customer_material' },
+    ],
+  })
+  await receive({
+    organization_id: ORG, dc_id: inward.document.id,
+    lines: inward.items.map(item => ({ dc_item_id: item.id, received_qty: 100, shortage_qty: 0, excess_qty: 0, damaged_qty: 0, inspection_required: true })),
+  })
+  await inspect({
+    organization_id: ORG, dc_id: inward.document.id,
+    lines: inward.items.map(item => ({ dc_item_id: item.id, accepted_qty: 100, rejected_qty: 0, pending_qty: 0 })),
+  })
+
+  const outward = await saveCustomer({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-12-16', finalize: true,
+    reference_inward_dc_id: inward.document.id,
+    items: inward.items.map(item => ({ part_number: item.part_number, unit: 'NOS', declared_qty: 100, supply_source: 'customer_material', source_inward_item_id: item.id })),
+  })
+  reconOutward = outward.document
+  await dispatch({
+    organization_id: ORG, dc_id: reconOutward.id, proof_of_delivery_ref: 'POD/RECON-1',
+    lines: outward.items.map(item => ({ dc_item_id: item.id, dispatched_qty: 100 })),
+  })
+  await confirmDelivery({
+    organization_id: ORG, dc_id: reconOutward.id, proof_of_delivery_ref: 'POD/RECON-2', receiver_name: 'Balaji',
+    lines: outward.items.map(item => ({ dc_item_id: item.id, delivered_qty: 100 })),
+  })
+
+  const rows = await rpcRows('dc_billable_lines', ['::uuid', '::uuid'], ORG, reconOutward.id)
+  assertEqual(rows.length, 2, 'one billable row per dispatched line')
+  for (const row of rows) {
+    assertEqual(num(row.qty_billed), 0, 'nothing billed yet')
+    assertEqual(num(row.available_to_bill), 100, 'everything still available')
+  }
+})
+
+await test('21l. linking a bill reconciles line-level billing and reduces availability', async () => {
+  await q('reset role')
+  const bill = (await q(
+    `insert into public.bills (organization_id, customer_id, customer_name, bill_number, bill_date)
+     values ($1, $2, 'Customer A', 'BILL-RECON-1', '2026-12-17') returning id`, [ORG, customerId])).rows[0]
+  await q(
+    `insert into public.bill_items (organization_id, bill_id, line_no, product_name, unit, quantity, rate, discount, gst_rate, line_subtotal, taxable_amount, cgst_amount, sgst_amount, igst_amount, tax_amount, line_total, cess_rate, cess_amount)
+     values
+       ($1, $2, 1, 'KI-RECON-01', 'NOS', 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+       ($1, $2, 2, 'KI-RECON-02', 'NOS', 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)`, [ORG, bill.id])
+  await impersonate()
+
+  await rpc('dc_link_bills', { organization_id: ORG, dc_id: reconOutward.id, bills: [{ bill_id: bill.id }] })
+  reconBill = bill
+
+  // Line-level links were established by reconciling the bill against the challan.
+  const links = (await q(`select * from public.bill_dc_line_links where organization_id = $1 and bill_id = $2 order by bill_line_no`, [ORG, bill.id])).rows
+  assertEqual(links.length, 2, 'one line link per bill line')
+  assertEqual(num(links[0].qty_billed), 40)
+  assertEqual(num(links[1].qty_billed), 60)
+
+  // The cached column mirrors the audit trail.
+  const items = (await q(`select qty_billed from public.dc_items where organization_id = $1 and dc_id = $2 order by line_no`, [ORG, reconOutward.id])).rows
+  assertEqual(num(items[0].qty_billed), 40)
+  assertEqual(num(items[1].qty_billed), 60)
+
+  // The billable list reports the remainder, not the full total.
+  const rows = await rpcRows('dc_billable_lines', ['::uuid', '::uuid'], ORG, reconOutward.id)
+  assertEqual(num(rows[0].qty_billed), 40)
+  assertEqual(num(rows[0].available_to_bill), 60)
+  assertEqual(num(rows[1].qty_billed), 60)
+  assertEqual(num(rows[1].available_to_bill), 40)
+})
+
+await test('21m. a later bill can bill the remainder and no more', async () => {
+  await q('reset role')
+  const bill = (await q(
+    `insert into public.bills (organization_id, customer_id, customer_name, bill_number, bill_date)
+     values ($1, $2, 'Customer A', 'BILL-RECON-2', '2026-12-18') returning id`, [ORG, customerId])).rows[0]
+  await impersonate()
+
+  const rows = await rpcRows('dc_billable_lines', ['::uuid', '::uuid'], ORG, reconOutward.id)
+  assertEqual(num(rows[0].available_to_bill), 60)
+  assertEqual(num(rows[1].available_to_bill), 40)
+
+  // Bill exactly the remainder: allowed.
+  await rpc('bill_dc_lines', {
+    organization_id: ORG, bill_id: bill.id,
+    lines: [
+      { bill_line_no: 1, dc_item_id: rows[0].item_id, qty_billed: 60 },
+      { bill_line_no: 2, dc_item_id: rows[1].item_id, qty_billed: 40 },
+    ],
+  })
+  const after = await rpcRows('dc_billable_lines', ['::uuid', '::uuid'], ORG, reconOutward.id)
+  assertEqual(num(after[0].available_to_bill), 0, 'the whole line is billed')
+  assertEqual(num(after[1].available_to_bill), 0)
+
+  // Over the remainder is refused.
+  await assertRejects(
+    () => rpc('bill_dc_lines', {
+      organization_id: ORG, bill_id: bill.id,
+      lines: [{ bill_line_no: 1, dc_item_id: rows[0].item_id, qty_billed: 1 }],
+    }),
+    'QUANTITY_EXCEEDED',
+    'a line already fully billed refuses any further quantity',
+  )
+})
+
+await test('21n. unlinking a bill removes its line billing and restores availability', async () => {
+  // Detach the first bill entirely; its line links go with it.
+  await rpc('dc_link_bills', { organization_id: ORG, dc_id: reconOutward.id, bills: [] })
+  const links = (await q(`select * from public.bill_dc_line_links where organization_id = $1 and bill_id = $2`, [ORG, reconBill.id])).rows
+  assertEqual(links.length, 0, 'unlinking removes the bill\'s line links')
+
+  // Availability returns to what the second bill consumed (60/40), so the
+  // first bill's 40/60 are given back.
+  const rows = await rpcRows('dc_billable_lines', ['::uuid', '::uuid'], ORG, reconOutward.id)
+  assertEqual(num(rows[0].available_to_bill), 40)
+  assertEqual(num(rows[1].available_to_bill), 60)
+})
+
 // ---------------------------------------------------------------------------
 // 15. Numbering
 // ---------------------------------------------------------------------------
@@ -1877,7 +2216,7 @@ await test('15a. allocates unique numbers per type and never reuses one', async 
   for (const { dc_type, dc_number } of numbers) {
     assert(!seen.has(dc_number), `duplicate document number ${dc_number}`)
     seen.set(dc_number, dc_type)
-    const series = { inward: 'KI/IN/', outward_customer: 'KI/OUT-C/', material_return: 'KI/RET/' }[dc_type]
+    const series = { inward: 'KI/IN/', outward_customer: 'KI/OUT/', material_return: 'KI/RET/' }[dc_type]
     assert(dc_number.startsWith(series), `${dc_number} should start with ${series}`)
   }
 })
@@ -1898,6 +2237,212 @@ await test('15b. refuses to save a duplicate number', async () => {
   } finally {
     await q('set local role authenticated')
   }
+})
+
+// ---------------------------------------------------------------------------
+// 15c-g. Typed challan numbers
+// ---------------------------------------------------------------------------
+//
+// The form now offers the next number and lets the operator type over it, so
+// an older challan's number can be recorded. These cases run in NUM_ORG, whose
+// sequences start clean, and call the same RPCs the browser calls.
+
+group('Typed challan numbers')
+
+const NUM_DATE = '2026-10-15'
+
+const numPeek = (dcType, reference = null) =>
+  q(`select public.dc_next_number($1::uuid, $2::text, $3::date${reference ? ', $4::uuid' : ''}) as n`,
+    reference ? [NUM_ORG, dcType, NUM_DATE, reference] : [NUM_ORG, dcType, NUM_DATE])
+    .then(out => out.rows[0]?.n ?? null)
+
+const numFy = async () => {
+  const peeked = await numPeek('inward')
+  const match = String(peeked).match(/^KI\/IN\/(.+)\/\d{4}$/)
+  assert(match, `peek format unexpected: ${peeked}`)
+  return match[1]
+}
+
+await test('15c. peeks the next number without consuming it', async () => {
+  const first = await numPeek('inward')
+  const second = await numPeek('inward')
+  assertEqual(first, second, 'two peeks must agree')
+  assert(/^KI\/IN\/\d{2}(\d{2})?-\d{2}\/\d{4}$/.test(String(first)), `unexpected peek format: ${first}`)
+  // A peek must not take the number: an automatic save right after gets it.
+  const created = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-NUM0', unit: 'NOS', declared_qty: 10, supply_source: 'customer_material' }],
+  })
+  assertEqual(created.document.dc_number, first, 'a peek must not consume the next number')
+})
+
+await test('15d. saves a typed series number exactly, and advances the sequence past it', async () => {
+  const fy = await numFy()
+  const typed = `KI/IN/${fy}/0042`
+  const created = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    dc_number: typed,
+    items: [{ part_number: 'KI-NUM', unit: 'NOS', declared_qty: 10, supply_source: 'customer_material' }],
+  })
+  assertEqual(created.document.dc_number, typed, 'the typed number must be stored exactly')
+  // The next automatic number must skip 0042.
+  const auto = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-NUM2', unit: 'NOS', declared_qty: 10, supply_source: 'customer_material' }],
+  })
+  const serial = Number(String(auto.document.dc_number).match(/\d+$/)[0])
+  assert(serial > 42, `next automatic serial should be past 0042, got ${auto.document.dc_number}`)
+})
+
+await test('15e. refuses a typed number already used by another challan', async () => {
+  const existing = (await q(`select dc_number from public.dc_documents where organization_id = $1 and dc_type = 'inward' order by created_at limit 1`, [NUM_ORG])).rows[0].dc_number
+  await assertRejects(
+    () => saveInward({
+      organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+      dc_number: existing,
+      items: [{ part_number: 'KI-NUM3', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+    }),
+    'already used',
+    'a duplicate typed number must be refused',
+  )
+})
+
+await test('15f. stores a non-series number as typed and leaves the sequence alone', async () => {
+  const created = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    dc_number: 'INV-99',
+    items: [{ part_number: 'KI-NUM4', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  assertEqual(created.document.dc_number, 'INV-99', 'a non-series number must be stored as typed')
+  // The next automatic number must be exactly the next free one: a non-series
+  // number must not have moved the sequence.
+  const peeked = await numPeek('inward')
+  const auto = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-NUM4b', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  assertEqual(auto.document.dc_number, peeked, 'a non-series number must not move the sequence')
+})
+
+await test('15g. refuses a typed number that clashes with the mirrored outward serial', async () => {
+  const inward = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-NUM5', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  await assertRejects(
+    () => saveCustomer({
+      organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+      reference_inward_dc_id: inward.document.id,
+      dc_number: 'KI/OUT/26-27/9999',
+      items: [],
+    }),
+    'must be the number of the inward challan',
+    'a mismatched typed number on an outward challan answering an inward must be refused',
+  )
+})
+
+// ---------------------------------------------------------------------------
+// 15h-k. Renumbering a saved challan
+// ---------------------------------------------------------------------------
+// An edit may change the number; the change is validated exactly like a typed
+// creation number, and the sequence moves past a new series number. A save that
+// does not touch the field leaves the stored number alone.
+
+group('Renumber a saved challan')
+
+await test('15h. renumbers a saved challan to a typed series number and advances the sequence', async () => {
+  const fy = await numFy()
+  const created = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-RN0', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  const target = created.document.id
+  const renamed = `KI/IN/${fy}/0077`
+  const edited = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    dc_id: target,
+    dc_number: renamed,
+    items: [{ part_number: 'KI-RN0', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  assertEqual(edited.document.id, target, 'the same document is edited')
+  assertEqual(edited.document.dc_number, renamed, 'a renumbered challan stores the new number')
+  // The next automatic number must skip 0077.
+  const auto = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-RN0b', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  const serial = Number(String(auto.document.dc_number).match(/\d+$/)[0])
+  assert(serial > 77, `next automatic serial should be past 0077, got ${auto.document.dc_number}`)
+})
+
+await test('15i. an edit that does not touch the number keeps it', async () => {
+  const created = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-RN1', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  const edited = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    dc_id: created.document.id,
+    items: [{ part_number: 'KI-RN1', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  assertEqual(edited.document.dc_number, created.document.dc_number, 'an untouched number stays')
+})
+
+await test('15j. refuses a renumber onto a number another challan holds', async () => {
+  const a = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-RN2', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  const b = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-RN2b', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  await assertRejects(
+    () => saveInward({
+      organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+      dc_id: b.document.id,
+      dc_number: a.document.dc_number,
+      items: [{ part_number: 'KI-RN2b', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+    }),
+    'already used',
+    'renumbering onto a number another challan holds must be refused',
+  )
+})
+
+await test('15k. an edit that resends the stored number is accepted', async () => {
+  const created = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    items: [{ part_number: 'KI-RN3', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  const edited = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    dc_id: created.document.id,
+    dc_number: created.document.dc_number,
+    items: [{ part_number: 'KI-RN3', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  assertEqual(edited.document.dc_number, created.document.dc_number, 'resending the same number must not be treated as a duplicate')
+})
+
+await test('15l. editing a finalized challan keeps it finalized', async () => {
+  const created = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE, finalize: true,
+    items: [{ part_number: 'KI-RN4', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  assertEqual(created.document.status, 'issued', 'the finalized challan starts issued')
+  const target = created.document.id
+  const fy = await numFy()
+  const renamed = `KI/IN/${fy}/0088`
+  const edited = await saveInward({
+    organization_id: NUM_ORG, party_id: numCustomerId, dc_date: NUM_DATE,
+    dc_id: target,
+    dc_number: renamed,
+    items: [{ part_number: 'KI-RN4', unit: 'NOS', declared_qty: 1, supply_source: 'customer_material' }],
+  })
+  const row = (await q(`select status, finalized_at from public.dc_documents where id = $1`, [target])).rows[0]
+  assertEqual(edited.document.status, 'issued', 'a draft save must not unfinalize the challan')
+  assertEqual(row.status, 'issued', 'the stored status stays issued')
+  assert(row.finalized_at !== null, 'the finalization timestamp is preserved')
+  assertEqual(edited.document.dc_number, renamed, 'a finalized challan can still be renumbered')
 })
 
 // ---------------------------------------------------------------------------
@@ -2029,15 +2574,39 @@ await test('17l. credits a machining result that names a party but no owner', as
   // NULL material_owner_id, and 0017 matched the owner strictly, so the output
   // read as zero while the dispatch still counted: 0 + 0 - 50 = -50. Reproduced
   // on three parts before 0033.
-  await machining({
-    organization_id: ORG, party_id: customerId, material_owner_id: null,
-    source_dc_id: linkedOutward.id, source_dc_item_id: linkedOutwardItems[1].id,
-    part_number: 'KI-202', operation: 'CNC Turning', operation_date: '2026-10-09',
-    input_quantity: 40, input_unit: 'NOS',
-    accepted_output_quantity: 30, output_unit: 'NOS',
-    machining_rejection_quantity: 5, rework_quantity: 3, scrap_quantity: 2,
+  //
+  // A dedicated fixture: a single-line inward → outward pair, machined in one
+  // batch (the completeness gate refuses per-line records on a multi-line
+  // outward DC), with the material_owner_id left NULL exactly as the panel
+  // sends it when no owner is chosen.
+  const created = await saveInward({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-10-15', finalize: true,
+    items: [{ part_number: 'KI-505', unit: 'NOS', declared_qty: 40, supply_source: 'customer_material' }],
   })
-  const row = (await q(`select * from public.customer_material_ledger($1, $2)`, [ORG, customerId])).rows.find(r => r.part_number === 'KI-202')
+  const inwardItem = created.items[0].id
+  await receive({
+    organization_id: ORG, dc_id: created.document.id,
+    lines: [{ dc_item_id: inwardItem, received_qty: 40, inspection_required: true }],
+  })
+  await inspect({
+    organization_id: ORG, dc_id: created.document.id,
+    lines: [{ dc_item_id: inwardItem, accepted_qty: 40, pending_qty: 0 }],
+  })
+  const outward = await saveCustomer({
+    organization_id: ORG, party_id: customerId, dc_date: '2026-10-16', finalize: true,
+    items: [{ part_number: 'KI-505', unit: 'NOS', declared_qty: 40, supply_source: 'customer_material', source_inward_item_id: inwardItem }],
+  })
+  await machiningBatch({
+    organization_id: ORG, dc_id: outward.document.id,
+    lines: [{
+      dc_item_id: outward.items[0].id, party_id: customerId, material_owner_id: null,
+      part_number: 'KI-505', operation: 'CNC Turning', operation_date: '2026-10-16',
+      input_quantity: 40, input_unit: 'NOS', output_unit: 'NOS',
+      accepted_output_quantity: 30, remaining_quantity: 0,
+      machining_rejection_quantity: 5, rework_quantity: 3, scrap_quantity: 2,
+    }],
+  })
+  const row = (await q(`select * from public.customer_material_ledger($1, $2)`, [ORG, customerId])).rows.find(r => r.part_number === 'KI-505')
   assertEqual(num(row.accepted_output) > 0, true,
     'output recorded without an owner is still credited to the customer who owns the material')
 })
@@ -2323,7 +2892,7 @@ await q(
 // would match the outward by serial value instead of refusing.
 await q(
   `insert into public.dc_number_sequences (organization_id, dc_type, financial_year, next_value)
-   values ($1, 'inward', '2026-27', 6), ($1, 'outward_customer', '2026-27', 6)
+   values ($1, 'inward', '26-27', 6), ($1, 'outward_customer', '26-27', 6)
    on conflict (organization_id, dc_type, financial_year)
      do update set next_value = greatest(public.dc_number_sequences.next_value, excluded.next_value)`,
   [JOB_ORG],
@@ -2363,7 +2932,7 @@ await test('21a. an outward challan that answers an inward one takes the same se
   const inwardSerial = jobInward.dc_number.split('/').pop()
   assertEqual(
     outward.document.dc_number,
-    `KI/OUT-C/2026-27/${inwardSerial}`,
+    `KI/OUT/26-27/${inwardSerial}`,
     'the outward challan takes the same serial as the inward one it answers',
   )
   assertEqual(
@@ -2392,10 +2961,15 @@ await test('21b. a second outward for the same inward takes the next serial', as
     items: [{ part_number: 'KI-901', unit: 'NOS', declared_qty: 10, supply_source: 'customer_material', source_inward_item_id: jobInwardItem, customer_dc_number: '500' }],
   })
   const inwardSerial = jobInward.dc_number.split('/').pop()
+  const nextSerial = String(Number(inwardSerial) + 1).padStart(inwardSerial.length, '0')
   assertEqual(
     second.document.dc_number,
-    `KI/OUT-C/2026-27/${inwardSerial}-2`,
-    'a second outward for the same inward is numbered -2, so the first one keeps its number',
+    `KI/OUT/26-27/${nextSerial}`,
+    'a continuation outward takes the next shared serial instead of a -2 suffix',
+  )
+  assert(
+    second.document.dc_number !== jobOutward.dc_number,
+    'the continuation does not duplicate the first outward number',
   )
 })
 
@@ -2439,12 +3013,12 @@ await test('21e. the inward challan says the work is in process once the outward
 })
 
 await test('21f. lists the outward challans that answer an inward challan', async () => {
-  const outwards = await rpcRows('dc_outward_challans_for_inward', ['::uuid', '::uuid'], JOB_ORG, jobInward.id)
-  assertEqual(
-    outwards.map(row => row.dc_number).sort(),
-    [jobOutward.dc_number, `${jobOutward.dc_number}-2`].sort(),
-    'the inward challan can be read from the outward side as well',
-  )
+  const numbers = await rpcRows('dc_outward_challans_for_inward', ['::uuid', '::uuid'], JOB_ORG, jobInward.id)
+    .then(rows => rows.map(row => row.dc_number).sort())
+  assert(numbers.includes(jobOutward.dc_number), 'the first outward answers the inward')
+  assert(numbers.length === 2, 'the continuation outward also answers the inward')
+  assert(numbers.some(n => n !== jobOutward.dc_number), 'a second distinct outward number is listed')
+  assert(!numbers.some(n => n.split('/').pop().includes('-')), 'no suffixed continuation number')
 })
 
 await test('21g. a bill can carry the customer\'s own challan number, and it is found by it', async () => {
@@ -2474,7 +3048,7 @@ await test('21g. a bill can carry the customer\'s own challan number, and it is 
     'a challan with nothing dispatched on it is nothing to invoice')
 })
 
-await test('21h. refuses a bill reference written by somebody with no write access', async () => {
+await test('21i. refuses a bill reference written by somebody with no write access', async () => {
   const bill = await rpc('save_bill', {
     organization_id: JOB_ORG, customer_id: jobCustomerId, bill_number: 'JOB-2', bill_date: '2026-11-06',
     tax_mode: 'intra', payment_status: 'unpaid', source_type: 'manual', verification_status: 'unverified',
@@ -2527,7 +3101,7 @@ const numberParts = value => {
 
 // A financial year nobody has used, so the numbers in it are predictable.
 const FRESH_DATE = '2027-06-01'
-const FRESH_YEAR = '2027-28'
+const FRESH_YEAR = '27-28'
 
 let otherInward = null
 let raisedBill = null
@@ -2578,8 +3152,8 @@ await test('22c. a number that names another challan is refused', async () => {
 
 await test('22d. a bill raised by hand takes a number no challan holds', async () => {
   const reserved = await reserveNumber(JOB_ORG, FRESH_DATE, null, [])
-  assert(/^\d{4}-\d{2}\/\d{4}$/.test(reserved.bill_number), 'the number is the financial year and a serial')
-  assertEqual(reserved.bill_number.split('/')[0], FRESH_YEAR, 'the number is in the bill\'s own financial year')
+  assert(/^KI\/BILL\/\d{2}-\d{2}\/\d{4}$/.test(reserved.bill_number), 'the number is the financial year and a serial')
+  assertEqual(numberParts(reserved.bill_number).year, FRESH_YEAR, 'the number is in the bill\'s own financial year')
 
   // The serial it took is not one the challan holds - the challan in that
   // financial year took 0001, so the bill had to move past it.

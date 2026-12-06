@@ -2,7 +2,7 @@ import { amountInWords } from '../lib/amount-in-words'
 import { billRemaining } from '../lib/calculations'
 import type { BillReferences } from '../lib/bill-references'
 import { referenceText } from '../lib/bill-references'
-import { displayDate, plainAmount } from '../lib/format'
+import { displayDate, plainAmount, rupeeDisplay } from '../lib/format'
 import type { Company } from '../lib/bill-pdf'
 import type { Bill, BillItem } from '../lib/types'
 
@@ -11,6 +11,7 @@ type Props = {
   items: BillItem[]
   company: Company
   references: BillReferences
+  paymentTerms: string[]
 }
 
 /**
@@ -53,11 +54,9 @@ function RefPair({ label, value }: { label: string; value: string | null | undef
  * `buildBillDefinition` one-for-one, so the on-screen preview, the browser
  * printout and the downloaded PDF are the same document viewed three ways.
  */
-export function BillPaper({ bill, items, company, references }: Props) {
+export function BillPaper({ bill, items, company, references, paymentTerms }: Props) {
   const hasDiscount = Number(bill.discount_total) > 0
   const hasPayment = bill.payment_status !== 'unpaid'
-
-  const rates = [...new Set(items.map(item => Number(item.gst_rate)))].sort((a, b) => a - b)
 
   return (
     <div className="bill-paper">
@@ -112,8 +111,8 @@ export function BillPaper({ bill, items, company, references }: Props) {
         <section className="bill-references">
           <span className="bill-label">DELIVERY CHALLANS</span>
           <div className="bill-ref-grid">
-            {references.customerDcNumbers.length > 0 && <RefPair label="Customer DC" value={referenceText(references.customerDcNumbers)} />}
-            {references.outwardDcNumbers.length > 0 && <RefPair label="Outward DC" value={referenceText(references.outwardDcNumbers)} />}
+            {references.customerDcNumbers.length > 0 && <RefPair label="CUSTOMER DC" value={referenceText(references.customerDcNumbers)} />}
+            {references.outwardDcNumbers.length > 0 && <RefPair label="OUTWARD DC" value={referenceText(references.outwardDcNumbers)} />}
           </div>
         </section>
       )}
@@ -124,7 +123,7 @@ export function BillPaper({ bill, items, company, references }: Props) {
         <thead>
           <tr>
             <th>#</th>
-            <th>Description</th>
+            <th>Product</th>
             <th>HSN</th>
             <th>Qty</th>
             <th>Rate (Rs.)</th>
@@ -140,8 +139,9 @@ export function BillPaper({ bill, items, company, references }: Props) {
             <tr key={item.id}>
               <td className="num">{index + 1}</td>
               <td className="bill-desc">
-                <strong>{item.product_name}</strong>
-                {item.description && <small>{item.description}</small>}
+                <strong>{item.product_code || item.product_name}</strong>
+                {item.product_code && item.product_name && <small>{item.product_name}</small>}
+                {item.description && item.description !== item.product_name && <small>{item.description}</small>}
               </td>
               <td className="mono">{item.hsn_code || '—'}</td>
               <td className="num">{plainAmount(item.quantity)} {item.unit}</td>
@@ -156,59 +156,62 @@ export function BillPaper({ bill, items, company, references }: Props) {
         </tbody>
       </table>
 
-      {/* Rate-wise tax summary. CGST and SGST are shown separately for a bill
-          within the state and IGST for a bill to another state - never both. */}
-      <section className="bill-tax-summary">
-        <span className="bill-label">TAX SUMMARY</span>
-        <table className="bill-items">
-          <thead>
-            <tr>
-              <th>GST rate</th>
-              <th>Taxable (Rs.)</th>
-              {bill.tax_mode === 'intra' ? <><th>CGST (Rs.)</th><th>SGST (Rs.)</th></> : <th>IGST (Rs.)</th>}
-            </tr>
-          </thead>
-          <tbody>
-            {rates.map(rate => {
-              const lines = items.filter(item => Number(item.gst_rate) === rate)
-              return (
-                <tr key={rate}>
-                  <td className="num">{rate}%</td>
-                  <td className="num">{plainAmount(lines.reduce((sum, item) => sum + Number(item.taxable_amount), 0))}</td>
-                  {bill.tax_mode === 'intra'
-                    ? <><td className="num">{plainAmount(lines.reduce((sum, item) => sum + Number(item.cgst_amount), 0))}</td><td className="num">{plainAmount(lines.reduce((sum, item) => sum + Number(item.sgst_amount), 0))}</td></>
-                    : <td className="num">{plainAmount(lines.reduce((sum, item) => sum + Number(item.igst_amount), 0))}</td>}
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
-      </section>
-
       {/* Amount in words on the left, the running totals on the right. */}
       <div className="bill-totals-wrap">
         <div className="bill-amount-words">
           <span className="bill-label">AMOUNT IN WORDS</span>
           <p className="bill-amount-in-words">{amountInWords(Number(bill.grand_total))}</p>
-          {bill.notes && <p className="bill-note">Notes: {bill.notes}</p>}
         </div>
         <dl className="bill-totals">
-          <div><dt>Subtotal</dt><dd>{plainAmount(bill.subtotal)}</dd></div>
-          {hasDiscount && <div><dt>Discount</dt><dd>- {plainAmount(bill.discount_total)}</dd></div>}
-          <div><dt>Taxable amount</dt><dd>{plainAmount(bill.taxable_amount)}</dd></div>
-          {bill.tax_mode === 'intra'
-            ? <><div><dt>CGST</dt><dd>{plainAmount(bill.cgst_amount)}</dd></div><div><dt>SGST</dt><dd>{plainAmount(bill.sgst_amount)}</dd></div></>
-            : <div><dt>IGST</dt><dd>{plainAmount(bill.igst_amount)}</dd></div>}
-          {Number(bill.cess_amount) > 0 && <div><dt>Cess</dt><dd>{plainAmount(bill.cess_amount)}</dd></div>}
-          <div className="bill-grand-total"><dt>Grand total</dt><dd>{plainAmount(bill.grand_total)}</dd></div>
+          <div><dt>Subtotal</dt><dd>Rs. {rupeeDisplay(bill.subtotal)}</dd></div>
+          {hasDiscount && <div><dt>Discount</dt><dd>- Rs. {rupeeDisplay(bill.discount_total)}</dd></div>}
+          <div><dt>Taxable amount</dt><dd>Rs. {rupeeDisplay(bill.taxable_amount)}</dd></div>
+          {bill.tax_mode === 'intra' && (
+            <>
+              <div><dt>CGST</dt><dd>Rs. {rupeeDisplay(bill.cgst_amount)}</dd></div>
+              <div><dt>SGST</dt><dd>Rs. {rupeeDisplay(bill.sgst_amount)}</dd></div>
+            </>
+          )}
+          <div className="bill-grand-total"><dt>Grand total</dt><dd>Rs. {rupeeDisplay(bill.grand_total)}</dd></div>
         </dl>
       </div>
 
-      {/* Signature block, matching the PDF. */}
-      <div className="bill-signature">
-        <p className="bill-signed-to">For {company.name}</p>
-        <p>____________________________</p>
-        <small className="bill-label">Authorised signatory</small>
+      {/* Everything below the totals is pushed to the physical bottom of the page,
+          so a one-item bill still shows bank details, signature and terms at the
+          very bottom edge instead of floating right under the table. */}
+      <div className="bill-bottom">
+        {(company.bank_name || company.bank_branch || company.bank_account_number || company.bank_ifsc || company.bank_account_name) && (
+          <div className="bill-bank-details">
+            <p className="bill-bank-label">Bank Details</p>
+            {company.bank_name && <p><strong>Bank:</strong> {company.bank_name}</p>}
+            {company.bank_branch && <p><strong>Branch:</strong> {company.bank_branch}</p>}
+            {company.bank_account_name && <p><strong>A/c Name:</strong> {company.bank_account_name}</p>}
+            {company.bank_account_number && <p><strong>Account Number:</strong> {company.bank_account_number}</p>}
+            {company.bank_ifsc && <p className="mono"><strong>IFSC:</strong> {company.bank_ifsc}</p>}
+          </div>
+        )}
+        {paymentTerms.length > 0 && (
+          <div className="bill-footer-block">
+            <div className="bill-terms">
+              <p className="bill-terms-label">Terms and Conditions:</p>
+              {paymentTerms.map((term: string, index: number) => (
+                <p className="bill-terms-body" key={index}>{term}</p>
+              ))}
+            </div>
+            <div className="bill-signature">
+              <p className="bill-signed-to">For {company.name}</p>
+              <p>____________________________</p>
+              <small className="bill-label">Authorised signatory</small>
+            </div>
+          </div>
+        )}
+        {paymentTerms.length === 0 && (
+          <div className="bill-signature">
+            <p className="bill-signed-to">For {company.name}</p>
+            <p>____________________________</p>
+            <small className="bill-label">Authorised signatory</small>
+          </div>
+        )}
       </div>
     </div>
   )

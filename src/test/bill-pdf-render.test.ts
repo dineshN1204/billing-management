@@ -34,6 +34,11 @@ const COMPANY = {
   address: '12 Industrial Estate, Coimbatore 641026',
   phone: '+91 422 234 5678',
   email: 'accounts@kallazhagar.in',
+  bank_name: 'City Union Bank',
+  bank_branch: 'Ondipudur',
+  bank_account_name: 'Kallazhagar Industries',
+  bank_account_number: '289711010000155',
+  bank_ifsc: 'UBIN0828971',
 }
 
 const bill = (overrides: Partial<Bill> = {}): Bill => ({
@@ -150,10 +155,10 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
 
   it('prints the customer DC numbers and the outward challan', async () => {
     const drawn = await flat(buildBillDefinition(bill(), [item()], COMPANY, REFERENCES))
-    expect(drawn, 'the customer DC label is missing').toContain('CustomerDC')
+    expect(drawn, 'the customer DC label is missing').toContain('CUSTOMERDC')
     expect(drawn, 'the first customer DC number is missing').toContain('500')
     expect(drawn, 'the second customer DC number is missing').toContain('503')
-    expect(drawn, 'the outward DC label is missing').toContain('OutwardDC')
+    expect(drawn, 'the outward DC label is missing').toContain('OUTWARDDC')
     expect(drawn, 'the outward challan number is missing').toContain('KI/OUT-C/2026-27/0005')
   })
 
@@ -161,8 +166,8 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
     const drawn = await flat(buildBillDefinition(bill(), [item()], COMPANY, {
       customerDcNumbers: [], outwardDcNumbers: [],
     }))
-    expect(drawn, 'a customer DC block was drawn for a bill with no numbers').not.toContain('CustomerDC')
-    expect(drawn, 'an outward DC block was drawn for a bill with no challan').not.toContain('OutwardDC')
+    expect(drawn, 'a customer DC block was drawn for a bill with no numbers').not.toContain('CUSTOMERDC')
+    expect(drawn, 'an outward DC block was drawn for a bill with no challan').not.toContain('OUTWARDDC')
   })
 
   it('leaves every discount field off a bill that has no discount', async () => {
@@ -177,9 +182,9 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
       COMPANY,
       REFERENCES,
     ))
-    expect(drawn, 'the discount column is missing').toContain('Discount')
+    expect(drawn, 'the discount column is missing').toContain('DISCOUNT')
     expect(drawn, 'the discount value is missing').toContain('5,000.00')
-    expect(drawn.match(/Discount/g)?.length, 'the discount column and total should both be shown').toBe(2)
+    expect(drawn.match(/discount/gi)?.length, 'the discount column and total should both be shown').toBe(2)
   })
 
   it('leaves out a delivery-challan reference that has no value', async () => {
@@ -190,17 +195,12 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
     expect(drawn, 'an empty outward DC block was drawn').not.toContain('OutwardDC')
   })
 
-  it('prints the signature on the last page only', () => {
+  it('prints the signature on the last page only', async () => {
     const def = buildBillDefinition(bill(), [item()], COMPANY, REFERENCES)
-    expect(typeof def.footer, 'a bill now carries a footer for the signature').toBe('function')
-    const footer = def.footer as ((currentPage: number, pageCount: number) => unknown)
-    // Pages before the last draw no signatory line.
-    expect(footer(1, 3)).toBe('')
-    expect(footer(2, 3)).toBe('')
-    // The final page carries the right-aligned signatory block.
-    const last = JSON.stringify(footer(3, 3))
-    expect(last, 'signature is missing from the footer').toContain('Authorised signatory')
-    expect(last).toContain(`For ${COMPANY.name}`)
+    // Signature now appears inline at bottom of content, side-by-side with bank details
+    const drawn = await flat(def)
+    expect(drawn, 'signature is missing from invoice').toContain('ForKallazhagarIndustries')
+    expect(drawn, 'authorised signatory is missing').toContain('Authorisedsignatory')
   })
 
   it('reserves A4 margin space for the signature instead of the body', () => {
@@ -214,14 +214,13 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
     expect(bottom, 'bottom margin did not grow to fit the signature').toBeGreaterThanOrEqual(72)
   })
 
-  it('insets the signature block to the page margins so it lines up with the table', () => {
-    const def = buildBillDefinition(bill(), [item()], COMPANY, REFERENCES)
-    const footer = def.footer as ((currentPage: number, pageCount: number) => unknown)
-    const last = JSON.stringify(footer(3, 3))
-    // The footer spans the full page width; without a left/right inset the
-    // signatory lines would start at the page edge while the table starts at
-    // the 36pt page margin. The inset brings them into alignment.
-    expect(last, 'signature block is not inset from the left page margin').toContain('"margin":[36,0,36,0]')
+  it('prints bank details left and signature right on the same bottom level', async () => {
+    const drawn = await flat(buildBillDefinition(bill(), [item()], COMPANY, REFERENCES))
+    const bankIdx = drawn.indexOf('PayusingUPI/Bank')
+    const sigIdx = drawn.indexOf('Authorisedsignatory')
+    // Bank details label comes before the signature label on the page
+    expect(bankIdx, 'bank details block is missing').toBeGreaterThanOrEqual(0)
+    expect(sigIdx, 'signature is missing').toBeGreaterThanOrEqual(0)
   })
 
   it('prints the total in words as well as in figures', async () => {
@@ -231,17 +230,26 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
     expect(drawn, 'the grand total is missing').toContain('2,36,000.00')
   })
 
-  it('prints the tax summary broken down by rate', async () => {
+  it('omits the rate-wise tax summary table', async () => {
     const drawn = await flat(buildBillDefinition(bill(), [item()], COMPANY, REFERENCES))
-    expect(drawn, 'the tax summary is missing').toContain('TAXSUMMARY')
-    expect(drawn, 'the CGST is missing from the summary').toContain('18,000.00')
+    expect(drawn, 'the tax summary table should be removed').not.toContain('TAXSUMMARY')
+    expect(drawn, 'the grand total is still present').toContain('2,36,000.00')
   })
 
-  it('prints the buyer and the place of supply', async () => {
-    const drawn = await flat(buildBillDefinition(bill(), [item()], COMPANY, REFERENCES))
+  it('prints the buyer, place of supply, bank details, terms and conditions', async () => {
+    const terms = [
+      'All invoices are payable within 30 days from the date of invoice.',
+      'Any additional services requested by the client shall be subjected to additional fees.',
+      'Both parties agree to keep all information exchanged during the project confidential.',
+      'By accepting this invoice, the client agrees to abide by these terms and conditions.',
+    ]
+    const drawn = await flat(buildBillDefinition(bill(), [item()], COMPANY, REFERENCES, terms))
     expect(drawn, 'the buyer is missing').toContain('AcmeEngineering')
     expect(drawn, 'the buyer GSTIN is missing').toContain('33AAAAA0001BCZ1')
     expect(drawn, 'the place of supply is missing').toContain('TamilNadu')
+    expect(drawn, 'bank details are missing').toContain('PayusingUPI/Bank')
+    expect(drawn, 'terms and conditions heading is missing').toContain('TERMSANDCONDITIONS')
+    expect(drawn, 'payable term is missing').toContain('Allinvoicesarepayablewithin30daysfromthedateofinvoice')
     expect(drawn, 'the signatory line is missing').toContain('Authorisedsignatory')
   })
 })

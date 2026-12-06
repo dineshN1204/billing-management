@@ -278,6 +278,8 @@ export type DcMachiningResult = {
    * before then. Zero on a record that finished everything it took.
    */
   remaining_quantity: number
+  /** When this machining result was recorded (date and time). */
+  created_at: string
   unit_conversion: boolean
   loss_reason: string | null
   rejection_reason: string | null
@@ -324,11 +326,30 @@ export type DcJobStatus =
   | 'not_started' | 'in_progress' | 'partially_delivered' | 'delivered'
 
 export const JOB_STATUS_LABEL: Record<DcJobStatus, string> = {
-  not_started: 'Job not started',
+  not_started: 'Work in process',
   in_progress: 'Work in process',
-  partially_delivered: 'Partly delivered',
+  partially_delivered: 'Work in process',
   delivered: 'Delivered',
 }
+
+/** Outward challan *is* its own delivery, so its stored status collapses to
+ * two delivery labels on screen: 'Partially Delivered' and 'Delivered'.
+ * Draft and cancelled stay visible; issued/dispatched/partially_delivered
+ * all read as Partially Delivered. */
+export const OUTWARD_STATUS_LABEL: Record<DcStatus, string> = {
+  draft: 'Draft',
+  issued: 'Partially Delivered',
+  dispatched: 'Partially Delivered',
+  partially_delivered: 'Partially Delivered',
+  delivered: 'Delivered',
+  cancelled: 'Cancelled',
+}
+
+/** Stored statuses that collapse to 'Partially Delivered' on an outward challan. */
+export const OUTWARD_PARTIAL_STATUSES: DcStatus[] = ['issued', 'dispatched', 'partially_delivered']
+
+/** Stored job statuses that collapse to 'Work in process' on an inward challan. */
+export const JOB_WIP_STATUSES: DcJobStatus[] = ['not_started', 'in_progress', 'partially_delivered']
 
 /** One row of `dc_job_progress`: the document rollup, or one of its lines. */
 export type DcJobProgressRow = {
@@ -365,6 +386,8 @@ export type DcInwardLine = {
   drawing_revision: string | null
   batch_lot_no: string | null
   unit: string
+  /** The product name / description, resolved by dc_inward_lines. */
+  description: string | null
   received_qty: number
   accepted_qty: number
   rejected_qty: number
@@ -408,6 +431,8 @@ export type DcBillableLine = {
   unit: string
   qty_dispatched: number
   qty_delivered: number
+  qty_billed: number
+  available_to_bill: number
 }
 
 /** One hit of `bill_ids_for_customer_dc`. */
@@ -516,7 +541,7 @@ export type DcSummary = {
   pending_inspection_quantity: number
   open_material_rejections: number
   pending_return_quantity: number
-  machining_rejections_this_month: number
+  rejections_this_month: number
   machining_results_recorded: number
 }
 
@@ -552,12 +577,20 @@ export type DcItemDraft = {
   unit: string
   supply_source: SupplySource
   declared_qty: string
+  /** Quantity being sent on this outward DC line. Blank until the operator fills it in. */
+  qty: string
   ordered_qty: string
   processing_operation: string
   material_owner_id: string
   item_remarks: string
   /** Set when the line was built from an inward line; travels to source_inward_item_id. */
   source_inward_item_id: string | null
+  /** Quantity rejected on this line, as typed (converted to a number on save). */
+  rejected_qty: string
+  /** Reason for the rejection. Either one of the predefined reasons, or 'Other'. */
+  rejection_reason: string
+  /** Custom rejection reason text, used when rejection_reason is 'Other'. */
+  rejection_reason_other: string
 }
 
 export const emptyItem = (): DcItemDraft => ({
@@ -575,15 +608,34 @@ export const emptyItem = (): DcItemDraft => ({
   unit: 'NOS',
   supply_source: 'customer_material',
   declared_qty: '',
+  qty: '',
   ordered_qty: '',
   processing_operation: '',
   material_owner_id: '',
   item_remarks: '',
   source_inward_item_id: null,
+  rejected_qty: '',
+  rejection_reason: '',
+  rejection_reason_other: '',
 })
 
-/** An item draft loaded back from a saved document, for editing. */
+/** Predefined rejection reasons. Must match the options in DcItemEditor. */
+export const REJECTION_REASONS: readonly string[] = [
+  'Dimensional Out of Tolerance',
+  'Material Rejection',
+  'Machining Rejection',
+  'Surface Finish Failure',
+  'Thread Defect',
+  'Wrong Dimension',
+  'Tool Damage',
+  'Handling Damage',
+]
+
+/** Backward-compatible draft loader: stores custom (non-predefined) rejection
+ *  reasons as 'Other' + custom text so old values survive editing. */
 export function draftFromItem(item: DcItem): DcItemDraft {
+  const stored = item.rejection_reason ?? ''
+  const isCustom = stored.trim() !== '' && !REJECTION_REASONS.includes(stored)
   return {
     key: crypto.randomUUID(),
     product_id: item.product_id,
@@ -599,10 +651,14 @@ export function draftFromItem(item: DcItem): DcItemDraft {
     unit: item.unit,
     supply_source: item.supply_source,
     declared_qty: String(item.declared_qty ?? 0),
+    qty: String(item.qty_dispatched ?? 0),
     ordered_qty: item.ordered_qty === null ? '' : String(item.ordered_qty),
     processing_operation: item.processing_operation ?? '',
     material_owner_id: item.material_owner_id ?? '',
     item_remarks: item.item_remarks ?? '',
     source_inward_item_id: item.source_inward_item_id ?? null,
+    rejected_qty: String(item.rejected_qty ?? 0),
+    rejection_reason: isCustom ? 'Other' : stored,
+    rejection_reason_other: isCustom ? stored : '',
   }
 }

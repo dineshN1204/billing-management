@@ -1,4 +1,4 @@
-import { StrictMode, Suspense, lazy, useRef, useState } from 'react'
+import { StrictMode, Suspense, lazy, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { AuthProvider, useAuth } from './lib/auth'
@@ -30,6 +30,7 @@ const ProductForm = lazy(() => import('./pages/Products').then(m => ({ default: 
 const Bills = lazy(() => import('./pages/Bills').then(m => ({ default: m.Bills })))
 const BillDetail = lazy(() => import('./pages/Bills').then(m => ({ default: m.BillDetail })))
 const BillForm = lazy(() => import('./pages/BillForm').then(m => ({ default: m.BillForm })))
+const BillSettingsPage = lazy(() => import('./pages/BillSettings').then(m => ({ default: m.BillSettingsPage })))
 const Scan = lazy(() => import('./pages/Scan').then(m => ({ default: m.Scan })))
 const ScanReview = lazy(() => import('./pages/Scan').then(m => ({ default: m.ScanReview })))
 const Reports = lazy(() => import('./pages/Reports').then(m => ({ default: m.Reports })))
@@ -45,11 +46,6 @@ const InwardList = lazy(() => import('./pages/DcList').then(m => ({ default: m.I
 const OutwardCustomerList = lazy(() => import('./pages/DcList').then(m => ({ default: m.OutwardCustomerList })))
 const AllChallans = lazy(() => import('./pages/DcList').then(m => ({ default: m.AllChallans })))
 const DcSearch = lazy(() => import('./pages/DcSearch').then(m => ({ default: m.DcSearch })))
-const DcInspection = lazy(() => import('./pages/DcOperations').then(m => ({ default: m.DcInspection })))
-const DcMovements = lazy(() => import('./pages/DcOperations').then(m => ({ default: m.DcMovements })))
-const DcPending = lazy(() => import('./pages/DcOperations').then(m => ({ default: m.DcPending })))
-const DcRejections = lazy(() => import('./pages/DcOperations').then(m => ({ default: m.DcRejections })))
-const DcLedger = lazy(() => import('./pages/DcLedger').then(m => ({ default: m.DcLedger })))
 const DcReports = lazy(() => import('./pages/DcReports').then(m => ({ default: m.DcReports })))
 const DcSettingsPage = lazy(() => import('./pages/DcReports').then(m => ({ default: m.DcSettingsPage })))
 const CustomerForm = lazy(() => import('./components/CustomerForm').then(m => ({ default: m.CustomerForm })))
@@ -84,15 +80,32 @@ function NewCustomer() {
  */
 function RequireSession() {
   const { user, organization, loading, loadError, refresh } = useAuth()
+  const navigate = useNavigate()
   const location = useLocation()
   const [retrying, setRetrying] = useState(false)
+  // A grace check re-reads the membership once before sending a returning member
+  // to onboarding. The initial mount's lookup can race with a cold compute or a
+  // stale PostgREST schema cache and come back empty even though the user has a
+  // workspace; a second read a moment later usually finds it.
+  const [graceChecked, setGraceChecked] = useState(false)
+  // Must run unconditionally every render (Rules of Hooks) so hook order stays
+  // stable across re-renders and redirects.
+  useEffect(() => {
+    if (!user || organization || loadError || graceChecked) return
+    setGraceChecked(true)
+    void refresh().then(snapshot => {
+      if (snapshot.organization) navigate('/', { replace: true })
+      else if (snapshot.loadError) navigate('/', { replace: true })
+      else navigate('/onboarding', { replace: true })
+    })
+  }, [user, organization, loadError, graceChecked, refresh, navigate])
   if (loading) return <Boot />
   const from = `${location.pathname}${location.search}`
   if (!user) return <Navigate to="/signin" replace state={{ from }} />
   // A lookup that failed means "unknown", never "no workspace": redirecting here
   // is what asked returning members to set up a workspace they already had.
   if (loadError) return <LoadWorkspaceError message={loadError} busy={retrying} onRetry={() => { setRetrying(true); void refresh().finally(() => setRetrying(false)) }} />
-  if (!organization) return <Navigate to="/onboarding" replace state={{ from }} />
+  if (!organization) return <Boot />
   // Route chunks download on demand, so every protected screen is wrapped in a
   // boundary. Without it a chunk failure would blank the app with no recovery,
   // and a slow connection would show a blank page mid-navigation.
@@ -104,7 +117,7 @@ function AppRoutes() {
     <Route path="/signin" element={<SignIn />} />
     <Route path="/onboarding" element={<Onboarding />} />
     <Route element={<RequireSession />}>
-      <Route element={<Shell />}><Route path="/" element={<Navigate to="/dc-dashboard" replace />} /><Route path="/billing-dashboard" element={<Dashboard />} /><Route path="/customers" element={<Customers />} /><Route path="/customers/new" element={<NewCustomer />} /><Route path="/customers/:id" element={<CustomerDetail />} /><Route path="/products" element={<Products />} /><Route path="/products/new" element={<ProductForm />} /><Route path="/products/:id" element={<ProductDetail />} /><Route path="/products/:id/edit" element={<ProductForm />} /><Route path="/bills" element={<Bills />} /><Route path="/bills/new" element={<BillForm />} /><Route path="/bills/:id" element={<BillDetail />} /><Route path="/bills/:id/edit" element={<BillForm />} /><Route path="/scan" element={<Scan />} /><Route path="/scan/review/:id" element={<ScanReview />} /><Route path="/reports" element={<Reports />} /><Route path="/reports/outstanding" element={<Outstanding />} /><Route path="/import" element={<Import />} /><Route path="/exports" element={<Exports />} /><Route path="/audit-log" element={<AuditLog />} /><Route path="/settings" element={<Settings />} /><Route path="*" element={<EmptyState title="Page not found" description="This route is not available." action="Go to dashboard" href="/billing-dashboard" />} /></Route>
+      <Route element={<Shell />}><Route path="/" element={<Navigate to="/dc-dashboard" replace />} /><Route path="/billing-dashboard" element={<Dashboard />} /><Route path="/customers" element={<Customers />} /><Route path="/customers/new" element={<NewCustomer />} /><Route path="/customers/:id" element={<CustomerDetail />} /><Route path="/products" element={<Products />} /><Route path="/products/new" element={<ProductForm />} /><Route path="/products/:id" element={<ProductDetail />} /><Route path="/products/:id/edit" element={<ProductForm />} /><Route path="/bills" element={<Bills />} /><Route path="/bills/new" element={<BillForm />} /><Route path="/bills/settings" element={<BillSettingsPage />} /><Route path="/bills/:id" element={<BillDetail />} /><Route path="/bills/:id/edit" element={<BillForm />} /><Route path="/scan" element={<Scan />} /><Route path="/scan/review/:id" element={<ScanReview />} /><Route path="/reports" element={<Reports />} /><Route path="/reports/outstanding" element={<Outstanding />} /><Route path="/import" element={<Import />} /><Route path="/exports" element={<Exports />} /><Route path="/audit-log" element={<AuditLog />} /><Route path="/settings" element={<Settings />} /><Route path="*" element={<EmptyState title="Page not found" description="This route is not available." action="Go to dashboard" href="/billing-dashboard" />} /></Route>
 
       {/*
         Delivery Challan module. It sits in the same session gate as Billing,
@@ -130,11 +143,6 @@ function AppRoutes() {
         <Route path="/dc/outward/customer/:id/edit" element={<DcForm dcType="outward_customer" />} />
         <Route path="/dc/all" element={<AllChallans />} />
         <Route path="/dc/search" element={<DcSearch />} />
-        <Route path="/dc/ledger" element={<DcLedger />} />
-        <Route path="/dc/inspection" element={<DcInspection />} />
-        <Route path="/dc/rejections" element={<DcRejections />} />
-        <Route path="/dc/pending" element={<DcPending />} />
-        <Route path="/dc/movements" element={<DcMovements />} />
         <Route path="/dc/reports" element={<DcReports />} />
         <Route path="/dc/settings" element={<DcSettingsPage />} />
       </Route>

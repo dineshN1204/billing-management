@@ -22,8 +22,18 @@ export type OrganizationRow = {
   address: string | null
   phone: string | null
   email: string | null
+  /** Payment collection period in days (default 45); bills are overdue past this. */
+  payment_term_days: number
   created_at: string
   updated_at: string
+  /** Bank name printed bottom-left on every invoice. */
+  bank_name: string | null
+  /** Account number printed bottom-left on every invoice. */
+  bank_account_number: string | null
+  /** IFSC / branch code printed bottom-left on every invoice. */
+  bank_ifsc: string | null
+  /** Branch name printed bottom-left on every invoice. */
+  bank_branch: string | null
 }
 
 export type CountResult = { count: number | null }
@@ -79,8 +89,48 @@ export type Database = {
       set_customer_verification: { Args: { target_customer_id: string; new_status: string }; Returns: Customer }
       dashboard_summary: { Args: { org_id: string }; Returns: { total_customers: number; total_bills: number; total_sales: number; current_fy_sales: number; pending_amount: number; bills_this_month: number } }
       customer_summary: { Args: { target_customer_id: string }; Returns: { bill_count: number; total_purchase: number; total_paid: number; pending_amount: number; total_gst: number; average_bill: number; last_bill: string | null } }
-      customer_products: { Args: { target_customer_id: string }; Returns: Array<{ product_name: string; quantity: number; total_amount: number; last_purchased: string }> }
+      customer_products: { Args: { target_customer_id: string }; Returns: Array<{ product_id: string | null; product_name: string; product_code: string | null; quantity: number; total_amount: number; last_purchased: string }> }
+      customer_payments: { Args: { target_customer_id: string }; Returns: Array<{ bill_number: string; bill_date: string; payment_status: string; payment_date: string; payment_method: string | null; paid_amount: number; remaining_amount: number }> }
+      customer_documents: { Args: { target_customer_id: string }; Returns: Array<{ bill_number: string; bill_date: string; file_name: string | null; file_path: string | null; mime_type: string | null; size_bytes: number }> }
+      customer_activity: { Args: { target_customer_id: string }; Returns: Array<{ id: number; created_at: string; actor_id: string | null; action: string; table_name: string; record_id: string | null; old_data: Record<string, unknown> | null; new_data: Record<string, unknown> | null; metadata: Record<string, unknown> }> }
       report_summary: { Args: { org_id: string; start_date: string; end_date: string }; Returns: { taxable: number; cgst: number; sgst: number; igst: number; total_gst: number; cess: number; sales: number; bills: number; pending: number } }
+      /**
+       * Unpaid/partial bills whose payment deadline has passed (bill date plus
+       * `payment_term_days`), oldest deadline first. Added by migration 0060.
+       */
+      overdue_bills: {
+        Args: { org_id: string; p_limit?: number }
+        Returns: Array<{
+          bill_id: string
+          bill_number: string
+          customer_id: string
+          customer_name: string
+          customer_gstin: string | null
+          bill_date: string
+          payment_status: Bill['payment_status']
+          grand_total: number
+          remaining_amount: number
+          deadline: string
+          days_overdue: number
+        }>
+      }
+      /** Count and total remaining amount of overdue bills, for the dashboard banner. */
+      overdue_summary: { Args: { org_id: string }; Returns: { count: number; amount: number } }
+      /** Per-bill-line pricing history for a product, filterable by customer. */
+      product_price_history: {
+        Args: { p_org: string; p_product_id: string; p_customer_id?: string | null }
+        Returns: Array<{
+          bill_date: string
+          bill_number: string
+          customer_name: string
+          customer_id: string
+          rate: number
+          quantity: number
+          discount: number
+          line_total: number
+          payment_status: Bill['payment_status']
+        }>
+      }
     }
     Enums: Record<string, never>
     CompositeTypes: Record<string, never>

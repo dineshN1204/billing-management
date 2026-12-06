@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowLeft, Download } from 'lucide-react'
-import { Button, Card, EmptyState, Field, Loading, PageTitle, SelectField, Status } from '../components/ui'
+import { Button, Card, DateField, EmptyState, Field, Loading, PageTitle, SelectField, Status } from '../components/ui'
 import { useAuth } from '../lib/auth'
 import { dcApi } from '../lib/dc-api'
 import { DISPOSITION_LABEL, type Disposition } from '../lib/dc-types'
 import { parseQty, pendingReturn, qty } from '../lib/dc-quantities'
 import { challanPath } from '../lib/navigation'
 import { exportCsv } from '../lib/csv'
-import { describeError, displayDate, explainError, friendlyError } from '../lib/format'
+import { describeError, displayDate, displayDateTime, explainError, friendlyError } from '../lib/format'
 
 /** A report row: the Data API returns each column as a scalar or null. */
 export type ReportRow = Record<string, string | number | boolean | null | undefined>
@@ -27,8 +27,8 @@ function DateRange({ from, to, setFrom, setTo }: {
 }) {
   return (
     <>
-      <Field label="From" type="date" value={from} onChange={e => setFrom(e.target.value)} />
-      <Field label="To" type="date" value={to} onChange={e => setTo(e.target.value)} />
+      <DateField label="From" value={from} onChange={setFrom} />
+      <DateField label="To" value={to} onChange={setTo} />
     </>
   )
 }
@@ -510,7 +510,7 @@ export function DcMovements() {
               <tbody>
                 {rows.map(row => (
                   <tr key={String(row.movement_type) + String(row.moved_at) + String(row.dc_number) + String(row.part_number)}>
-                    <td>{new Date(String(row.moved_at)).toLocaleString('en-IN')}</td>
+                    <td>{displayDateTime(String(row.moved_at))}</td>
                     <td>{row.is_reversal ? `${String(row.movement_type).replaceAll('_', ' ')} (reversal)` : String(row.movement_type).replaceAll('_', ' ')}</td>
                     <td><Link className="table-primary" to={row.dc_id ? challanPath(String(row.dc_id), String(row.dc_type)) : '/dc/all'}>{row.dc_number}</Link></td>
                     <td>{row.party_name}</td>

@@ -5,14 +5,16 @@ import { z } from 'zod'
 import Decimal from 'decimal.js'
 import { CustomerForm } from '../components/CustomerForm'
 import { DocumentPicker } from '../components/DocumentPicker'
-import { Button, Card, EmptyState, Field, Loading, PageTitle, SelectField, TextArea } from '../components/ui'
+import { QuickCreateProduct } from '../components/QuickCreateProduct'
+import { Button, Card, DateField, EmptyState, Field, Loading, PageTitle, SelectField, TextArea } from '../components/ui'
 import { useAuth } from '../lib/auth'
-import { billNumberForChallan, orderBySerial, pickNumberedChallan } from '../lib/bill-number'
+import { billNumberForChallan, numberSerial, orderBySerial, pickNumberedChallan } from '../lib/bill-number'
 import { calculateBill, paymentBalance } from '../lib/calculations'
 import { uploadDocument, validateDocument } from '../lib/documents'
-import { financialYear, displayDate, friendlyError, money, today } from '../lib/format'
+import { financialYear, displayDate, friendlyError, money, rupeeDisplay, today } from '../lib/format'
 import { db } from '../lib/db'
 import { dcApi } from '../lib/dc-api'
+import { escapeLike, isExactProductMatch } from '../lib/product-search'
 import { settleAll } from '../lib/async'
 import type { Bill, BillItem, BillPayload, BillPayloadItem, Customer, Product } from '../lib/types'
 
@@ -37,7 +39,27 @@ const itemEmpty = (): DraftItem => ({ product_name: '', unit: 'NOS', quantity: '
  * It is here so that taking a challan off the selection can take its lines
  * with it, and so the operator can see which line came from where.
  */
-type DraftItem = BillPayloadItem & { source_dc_id?: string }
+type DraftItem = BillPayloadItem & {
+  source_dc_id?: string
+  source_dc_item_id?: string
+  /** How much of this challan line is still available to bill. */
+  available_to_bill?: number
+  /** How much of this challan line has already been billed on other bills. */
+  qty_billed?: number
+  /** How much of this challan line the customer has confirmed taking. */
+  qty_delivered?: number
+}
+
+/** A bill already linked to a challan (read-only display in the form). */
+type LinkedBill = {
+  bill_id: string
+  bill_number: string
+  bill_date: string
+  customer_id: string
+  customer_name: string
+  grand_total: number
+  payment_status: string
+}
 
 /** One outward challan that can be invoiced. */
 type ChallanOption = {
@@ -71,8 +93,13 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
   const [customerQuery, setCustomerQuery] = useState('')
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null)
   const [creatingCustomer, setCreatingCustomer] = useState(false)
-  const [productQuery, setProductQuery] = useState<{ index: number; value: string } | null>(null)
+  const [productQuery, setProductQuery] = useState<{ index: number; value: string; field: 'product_code' | 'product_name' } | null>(null)
   const [productMatches, setProductMatches] = useState<Product[]>([])
+  // The workspace's product catalog, loaded once so a DC line can be matched to
+  // its product and pre-filled with rate, HSN and GST rate from the catalog.
+  const [products, setProducts] = useState<Product[]>([])
+  // Which line asked to create a new product from a typed name/part number.
+  const [createFor, setCreateFor] = useState<{ index: number; value: string } | null>(null)
   const [file, setFile] = useState<File | null>(null)
   const [fileError, setFileError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -87,6 +114,11 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
   // save can add the new ones and take the removed ones off without touching
   // the bills that share a challan.
   const [initialDcIds, setInitialDcIds] = useState<string[]>([])
+  // The bills already linked to each selected challan, keyed by challan id.
+  // This is display-only: it lets the operator see what has already been
+  // billed on a challan before they bill the rest. Link management itself
+  // stays in syncLinks (on save) and the DC detail page.
+  const [linkedByDc, setLinkedByDc] = useState<Record<string, LinkedBill[]>>({})
   // The challans of this customer that can be invoiced.
   const [challanOptions, setChallanOptions] = useState<ChallanOption[]>([])
   const [optionsLoading, setOptionsLoading] = useState(false)
@@ -98,6 +130,10 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
   // bill is saved with: one the operator chose, or the one the database
   // picks.
   const [numberChosen, setNumberChosen] = useState(Boolean(initial?.bill_number))
+  // The workspace's bill-numbering shape (prefix and segment), read once. It
+  // wraps the serial of a challan-raised bill; until it arrives the plain
+  // financial-year/serial form is used.
+  const [billSettings, setBillSettings] = useState<{ prefix: string; segment: string } | null>(null)
   const preview = useMemo(() => calculateBill(form.items, form.tax_mode), [form.items, form.tax_mode])
 
   /**
@@ -125,6 +161,17 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
     return numbers.join(', ')
   }, [selectedDcs, customerDcManual])
 
+  /** The challan options filtered by the typed customer DC number, so an operator
+   *  can type e.g. "777" and see only challans whose customer DC numbers match,
+   *  instead of scrolling through a long list. */
+  const filteredChallanOptions = useMemo(() => {
+    if (!customerDcManual?.trim()) return challanOptions
+    const q = customerDcManual.trim().toLowerCase()
+    return challanOptions.filter(dc =>
+      (dc.customer_dc_numbers ?? []).some(n => n.toLowerCase().includes(q)),
+    )
+  }, [challanOptions, customerDcManual])
+
   /**
    * The challan whose serial the bill number carries.
    */
@@ -138,20 +185,56 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
    * answers with the inward challan, the outward challan and the bill
    * together.
    *
+   * When one DC is billed across several bills, each bill keeps the same
+   * serial with a suffix: 0032, 0032-1, 0032-2. The suffix is computed from
+   * the bills already linked to these DCs, so the number shown here is what
+   * the database will return on save.
+   *
    * A bill that is being edited keeps the number it was saved with. Renaming
    * an invoice that has gone out is not a decision this form makes.
    */
   const derivedNumber = useMemo(() => {
     if (id || !numberedChallan) return null
-    return billNumberForChallan(numberedChallan.dc_number, financialYear(form.bill_date))
-  }, [id, numberedChallan, form.bill_date])
+    const base = billNumberForChallan(numberedChallan.dc_number, financialYear(form.bill_date), billSettings ?? undefined)
+    if (!base) return null
+
+    const baseSerial = numberSerial(base)
+    if (!baseSerial) return base
+
+    // The base part before any dash-suffix: 0032-1 -> 0032, 0032 -> 0032
+    const baseNumber = baseSerial.split('-')[0]
+
+    // Collect suffixes already in use for this base serial across the
+    // selected DCs. Suffix 0 means the base number itself is taken.
+    const usedSuffixes = new Set<number>()
+    for (const dc of selectedDcs) {
+      for (const bill of linkedByDc[dc.dc_id] ?? []) {
+        const s = numberSerial(bill.bill_number)
+        if (!s) continue
+        const parts = s.split('-')
+        if (parts[0] !== baseNumber) continue
+        if (parts.length === 1) {
+          usedSuffixes.add(0)
+        } else {
+          const n = Number(parts[1])
+          if (Number.isFinite(n)) usedSuffixes.add(n)
+        }
+      }
+    }
+
+    // Find the next available suffix: 0 means the base number is free.
+    let suffix = 0
+    while (usedSuffixes.has(suffix)) suffix++
+
+    return suffix === 0 ? base : `${base}-${suffix}`
+  }, [id, numberedChallan, form.bill_date, billSettings, selectedDcs, linkedByDc])
 
   /** The number the field shows: the challan's, or the one in the form. */
   const shownNumber = derivedNumber ?? form.bill_number
 
   /** What the number is, and why it is what it is. */
   const numberHint = derivedNumber
-    ? `Taken from challan ${numberedChallan?.dc_number}. A bill and the challan it pays for carry the same number.`
+    ? `Taken from challan ${numberedChallan?.dc_number}. A bill and the challan it pays for carry the same number; if this DC is already billed, a suffix is added (${derivedNumber}).`
     : numberChosen
       ? 'Your own number. A number printed on a paper invoice is kept exactly as it is.'
       : `The next free bill number in ${financialYear(form.bill_date)}. Type another one if the bill was numbered by hand.`
@@ -180,6 +263,21 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
   }, [organization, id, derivedNumber, numberChosen, form.bill_date])
 
   /**
+   * The workspace's bill-numbering shape (prefix and segment). It wraps the
+   * serial of a challan-raised bill: a challan KI/OUT-C/2026-27/0020 is
+   * billed as KI/INV/2026-27/0020, not as the bare serial. A failed read
+   * simply leaves the default plain form in place.
+   */
+  useEffect(() => {
+    if (!organization) return
+    let active = true
+    void dcApi.billSettings(organization.id)
+      .then(settings => { if (active && settings) setBillSettings({ prefix: settings.prefix, segment: settings.segment_code }) })
+      .catch(() => { /* keep the default form */ })
+    return () => { active = false }
+  }, [organization])
+
+  /**
    * Pre-fills the bill from an outward challan: /bills/new?dc=<id>.
    *
    * Part, quantity, unit and the customer come across. **Rates do not**, and
@@ -202,39 +300,64 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
     // Editing an existing bill, or one opened without a challan: leave it alone.
     if (initial?.items?.length) return
     let active = true
-    void dcApi.billableLines(organization.id, dcId)
-      .then(lines => {
-        if (!active || lines.length === 0) return
-        const first = lines[0]!
-        const option: ChallanOption = {
-          dc_id: dcId,
-          dc_number: first.dc_number,
-          dc_date: first.dc_date,
-          dc_status: 'issued',
-          reference_inward_number: null,
-          customer_dc_numbers: first.customer_dc_numbers,
-          line_count: lines.length,
-          total_dispatched: lines.reduce((sum, line) => sum + Number(line.qty_dispatched), 0),
-        }
-        setSelectedDcs([option])
-        setForm(old => ({
-          ...old,
-          customer_id: old.customer_id || first.party_id,
-          // Same-day so the bill and the delivery agree on their period.
-          bill_date: old.bill_date || today(),
-          notes: old.notes || `Delivery challan ${first.dc_number}${
-            first.customer_dc_numbers?.length ? ` (customer ${first.customer_dc_numbers.join(', ')})` : ''
-          }`,
-          items: lines.map(line => ({
-            ...itemEmpty(),
-            product_name: line.part_number,
-            description: line.description ?? '',
-            quantity: String(line.qty_dispatched),
-            unit: line.unit,
-            rate: '0',
-            source_dc_id: dcId,
-          })),
-        }))
+    void Promise.all([
+      dcApi.billableLines(organization.id, dcId),
+      // Match each line to the product catalog so rate, HSN and GST rate come
+      // pre-filled from the product the operator already catalogued.
+      db.from('products').select('*').eq('organization_id', organization.id).is('deleted_at', null),
+    ]).then(([linesResult, productsResult]) => {
+      const lines = linesResult ?? []
+      const catalog = (productsResult.data ?? []) as Product[]
+      const byCode = new Map(catalog.map(p => [p.product_code, p]))
+      if (!active || lines.length === 0) return
+      const first = lines[0]!
+      const option: ChallanOption = {
+        dc_id: dcId,
+        dc_number: first.dc_number,
+        dc_date: first.dc_date,
+        dc_status: 'issued',
+        reference_inward_number: null,
+        customer_dc_numbers: first.customer_dc_numbers,
+        line_count: lines.length,
+        total_dispatched: lines.reduce((sum, line) => sum + Number(line.qty_dispatched), 0),
+      }
+      setSelectedDcs([option])
+      setForm(old => ({
+        ...old,
+        customer_id: old.customer_id || first.party_id,
+        // Same-day so the bill and the delivery agree on their period.
+        bill_date: old.bill_date || today(),
+        notes: old.notes || 'Thank you for the Business',
+        items: lines
+          // Bill only what the customer has confirmed taking. A line that has
+          // been dispatched but not yet delivered has nothing to invoice yet.
+          .filter(line => line.available_to_bill > 0)
+          .map(line => {
+            const product = byCode.get(line.part_number)
+            return {
+              ...itemEmpty(),
+              product_id: product?.id ?? null,
+              product_code: line.part_number,
+              product_name: line.description ?? line.part_number,
+              hsn_code: product?.hsn_code ?? null,
+              description: line.description ?? '',
+              quantity: String(line.available_to_bill),
+              unit: line.unit,
+              rate: product ? String(product.default_rate) : '0',
+              gst_rate: product ? String(product.gst_rate) : itemEmpty().gst_rate,
+              source_dc_id: dcId,
+              source_dc_item_id: line.item_id,
+              available_to_bill: line.available_to_bill,
+              qty_billed: line.qty_billed,
+              qty_delivered: line.qty_delivered,
+            }
+          }),
+      }))
+        // Show the bills already linked to this challan so the operator can see
+        // what has already been billed before they bill the rest.
+        void dcApi.linkedBills(organization.id, dcId)
+          .then(bills => { if (active) setLinkedByDc(old => ({ ...old, [dcId]: bills })) })
+          .catch(() => { if (active) setLinkedByDc(old => ({ ...old, [dcId]: [] })) })
       })
       .catch(cause => { if (active) setError(`${friendlyError(cause)} The bill was not filled from the challan.`) })
     return () => { active = false }
@@ -277,14 +400,38 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
     return () => { active = false }
   }, [form.customer_id, organization])
   useEffect(() => {
-    if (!productQuery || !organization || productQuery.value.length < 2) { setProductMatches([]); return }
+    if (!organization) return
+    let active = true
+    void db.from('products').select('*').eq('organization_id', organization.id).is('deleted_at', null).order('name').then(({ data }) => { if (active) setProducts((data ?? []) as Product[]) })
+    return () => { active = false }
+  }, [organization])
+  useEffect(() => {
+    if (!productQuery || !organization || productQuery.value.trim().length < 2) { setProductMatches([]); return }
     let active = true
     const timer = window.setTimeout(async () => {
-      const { data } = await db.from('products').select('*').eq('organization_id', organization.id).is('deleted_at', null).ilike('name', `%${productQuery.value.replace(/[\\%_]/g, '\\$&')}%`).limit(6)
+      // Match against the field that was typed in: product code searches codes,
+      // product name searches names. This keeps the suggestions relevant to
+      // where the operator is typing.
+      const q = escapeLike(productQuery.value.trim())
+      const column = productQuery.field === 'product_code' ? 'product_code' : 'name'
+      const { data } = await db.from('products').select('*').eq('organization_id', organization.id).is('deleted_at', null).ilike(column, `%${q}%`).limit(6)
       if (active) setProductMatches((data ?? []) as Product[])
     }, 200)
     return () => { active = false; window.clearTimeout(timer) }
   }, [productQuery, organization])
+
+  // Close product suggestions when clicking outside the input or the suggestion list.
+  useEffect(() => {
+    if (!productQuery) return
+    function handleClickOutside(e: MouseEvent) {
+      const target = e.target as Element | null
+      if (!target?.closest('.product-input') && !target?.closest('.product-suggestions')) {
+        setProductQuery(null)
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside)
+    return () => document.removeEventListener('mousedown', handleClickOutside)
+  }, [productQuery])
   useEffect(() => {
     if (!id || !organization) return
     let active = true
@@ -329,6 +476,18 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
         }))
         setSelectedDcs(options)
         setInitialDcIds(options.map(option => option.dc_id))
+        // Load the bills already linked to each challan this bill pays for so
+        // the operator can see what has already been billed against them.
+        void Promise.all(options.map(option =>
+          dcApi.linkedBills(organization.id, option.dc_id)
+            .then(bills => ({ dcId: option.dc_id, bills }))
+            .catch(() => ({ dcId: option.dc_id, bills: [] as LinkedBill[] })),
+        )).then(entries => {
+          if (!active) return
+          const next: Record<string, LinkedBill[]> = {}
+          for (const e of entries) next[e.dcId] = e.bills
+          setLinkedByDc(next)
+        })
       })
       .catch(() => { if (active) { setSelectedDcs([]); setInitialDcIds([]) } })
     return () => { active = false }
@@ -336,7 +495,7 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
 
   function updateItem(index: number, key: keyof BillPayloadItem, value: string) {
     setForm(old => ({ ...old, items: old.items.map((item, i) => i === index ? { ...item, [key]: value, ...(key === 'product_name' ? { product_id: null } : {}) } : item) }))
-    if (key === 'product_name') setProductQuery({ index, value })
+    if (key === 'product_name') setProductQuery({ index, value, field: 'product_name' })
   }
   function selectProduct(index: number, product: Product) {
     setForm(old => ({ ...old, items: old.items.map((item, i) => i === index ? { ...item, product_id: product.id, product_name: product.name, product_code: product.product_code, hsn_code: product.hsn_code, description: product.description, unit: product.unit, rate: String(product.default_rate), gst_rate: String(product.gst_rate) } : item) }))
@@ -356,26 +515,49 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
     if (selected) {
       setSelectedDcs(old => old.filter(dc => dc.dc_id !== option.dc_id))
       setForm(old => ({ ...old, items: old.items.filter(item => item.source_dc_id !== option.dc_id) }))
+      setLinkedByDc(old => {
+        const next = { ...old }
+        delete next[option.dc_id]
+        return next
+      })
       return
     }
     setSelectedDcs(old => [...old, option])
     try {
       const lines = await dcApi.billableLines(organization.id, option.dc_id)
+      const byCode = new Map(products.map(p => [p.product_code, p]))
       setForm(old => ({
         ...old,
         items: [
           ...old.items,
-          ...lines.map(line => ({
-            ...itemEmpty(),
-            product_name: line.part_number,
-            description: line.description ?? '',
-            quantity: String(line.qty_dispatched),
-            unit: line.unit,
-            rate: '0',
-            source_dc_id: option.dc_id,
-          })),
+          ...lines
+            // Bill only what the customer has confirmed taking on this challan.
+            .filter(line => line.available_to_bill > 0)
+            .map(line => {
+              const product = byCode.get(line.part_number)
+              return {
+                ...itemEmpty(),
+                product_id: product?.id ?? null,
+                product_code: line.part_number,
+                product_name: line.description ?? line.part_number,
+                hsn_code: product?.hsn_code ?? null,
+                description: line.description ?? '',
+                quantity: String(line.available_to_bill),
+                unit: line.unit,
+                rate: product ? String(product.default_rate) : '0',
+                gst_rate: product ? String(product.gst_rate) : itemEmpty().gst_rate,
+                source_dc_id: option.dc_id,
+                source_dc_item_id: line.item_id,
+                available_to_bill: line.available_to_bill,
+                qty_billed: line.qty_billed,
+                qty_delivered: line.qty_delivered,
+              }
+            }),
         ],
       }))
+      // Show the bills already linked to this challan.
+      const bills = await dcApi.linkedBills(organization.id, option.dc_id)
+      setLinkedByDc(old => ({ ...old, [option.dc_id]: bills }))
     } catch (cause) {
       // The challan stays selected, but without its lines: a silent removal
       // would be worse than a half-added challan.
@@ -431,6 +613,16 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
       // product rejected saves the server would happily accept.
       if (new Decimal(item.discount || 0).greaterThan(new Decimal(item.quantity || 0).mul(item.rate || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP))) { setError(`Item ${index + 1}: discount exceeds line value.`); return }
       if (Number(item.cess_rate || 0) > 0 && Number(item.cess_amount || 0) > 0) { setError(`Item ${index + 1}: use either a cess rate or a fixed cess amount.`); return }
+      // A DC-linked line can only bill what is still available: dispatched
+      // less already billed. The database enforces this on save; this is the
+      // form saying so before the round trip.
+      if (item.source_dc_item_id && item.available_to_bill !== undefined) {
+        const qty = Number(item.quantity || 0)
+        if (qty > item.available_to_bill + 0.0005) {
+          setError(`Item ${index + 1}: only ${item.available_to_bill} of ${item.product_name} remains to be billed on this challan.`)
+          return
+        }
+      }
     }
     // A partly paid bill says how much has been received. Without it, "partial"
     // is a word rather than a figure, and everything that depends on the
@@ -498,13 +690,48 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
         throw result.error
       }
       const saved = (result.data as { bill: Bill }).bill
-      // Link the challans this bill pays for. The bill is already saved by this
-      // point, so a failure here leaves a real bill with a missing link -
-      // reported rather than swallowed, and still navigable.
+      // After the bill is saved two independent records are still to be made:
+      // the document-level links to the challans it pays for, and the
+      // line-level billing (how much of each challan line this bill consumes).
+      // Neither depends on the other, so a failure in one must not skip the
+      // other. The bill itself is already saved either way, and problems are
+      // collected and reported together rather than aborting the flow.
+      const problems: string[] = []
+      // Line-level billing. On a create every challan-sourced line is new. On
+      // an edit only lines from challans added in this session are new - lines
+      // from challans the bill already paid for were billed when the bill was
+      // created, and re-billing them would double-count availability.
+      const newDcSet = new Set(
+        id
+          ? selectedDcs.map(dc => dc.dc_id).filter(dcId => !initialDcIds.includes(dcId))
+          : selectedDcs.map(dc => dc.dc_id),
+      )
+      const dcLineLinks: { bill_line_no: number; dc_item_id: string; qty_billed: number }[] = []
+      form.items.forEach((item, index) => {
+        if (!item.source_dc_item_id || !item.source_dc_id || !newDcSet.has(item.source_dc_id)) return
+        dcLineLinks.push({
+          bill_line_no: index + 1,
+          dc_item_id: item.source_dc_item_id,
+          qty_billed: Number(item.quantity || 0),
+        })
+      })
+      if (dcLineLinks.length > 0) {
+        try {
+          await dcApi.billDcLines(organization.id, { bill_id: saved.id, lines: dcLineLinks })
+        } catch (cause) {
+          problems.push(`the challan line billing could not be recorded (${friendlyError(cause)})`)
+        }
+      }
+      // Document-level links. The bill is already saved by this point, so a
+      // failure here leaves a real bill with a missing link - reported rather
+      // than swallowed, and still navigable.
       const failedLinks = await syncLinks(saved.id)
       if (failedLinks.length) {
         const names = selectedDcs.filter(dc => failedLinks.includes(dc.dc_id)).map(dc => dc.dc_number).join(', ')
-        setError(`Bill ${saved.bill_number} was saved, but it could not be linked to challan ${names}. Open the challan and attach the bill there.`)
+        problems.push(`it could not be linked to challan ${names}`)
+      }
+      if (problems.length) {
+        setError(`Bill ${saved.bill_number} was saved, but ${problems.join('; ')}. Open the challan and attach the bill there.`)
         navigate(`/bills/${saved.id}`)
         return
       }
@@ -546,17 +773,43 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
   if (organization?.role === 'viewer') return <EmptyState title="Read-only access" description="You cannot change bills with this role." />
   return <><PageTitle eyebrow={source === 'ocr' ? 'OCR REVIEW' : 'BILL ENTRY'} title={id ? 'Edit bill' : source === 'ocr' ? 'Verify extracted bill' : 'New bill'} description={id ? 'Saving checks for edits made by another user.' : 'Enter historical bills accurately; missing GSTIN is allowed.'} /><div className="editor-layout"><div className="editor-main">
     <Card className="section-card"><div className="section-heading"><span className="section-number">01</span><div><h2>Customer</h2><p>Link this bill to an existing customer.</p></div></div><div className="field"><span>Search customers</span><input aria-label="Find customer" placeholder="Type company name..." value={customerQuery} onChange={e => setCustomerQuery(e.target.value)} /></div>{selectedCustomer && <div className="selected-entity"><strong>{selectedCustomer.name}</strong><small>{selectedCustomer.gstin || 'GSTIN needs verification'}</small><Button variant="ghost" onClick={() => setForm(old => ({ ...old, customer_id: '' }))}>Change</Button></div>}{!selectedCustomer && <div className="choices">{customers.map(customer => <button key={customer.id} type="button" onClick={() => { setForm(old => ({ ...old, customer_id: customer.id })); setCustomerQuery('') }}><strong>{customer.name}</strong><small>{customer.gstin || 'No GSTIN'}</small></button>)}</div>}<Button variant="secondary" type="button" onClick={() => setCreatingCustomer(true)}><Plus size={15} /> Create new customer</Button></Card>
-    <Card className="section-card"><div className="section-heading"><span className="section-number">02</span><div><h2>Bill details</h2><p>Financial year is derived from the bill date.</p></div></div><div className="form-grid"><Field label="Bill number" required maxLength={64} readOnly={Boolean(derivedNumber)} hint={numberHint} value={shownNumber} onChange={e => { setNumberChosen(true); setForm(old => ({ ...old, bill_number: e.target.value })) }} /><Field label="Bill date" required type="date" value={form.bill_date} onChange={e => setForm(old => ({ ...old, bill_date: e.target.value }))} /><Field label="Financial year" value={financialYear(form.bill_date)} readOnly /><Field label="Place of supply" value={form.place_of_supply} onChange={e => setForm(old => ({ ...old, place_of_supply: e.target.value }))} /><SelectField label="Tax type" value={form.tax_mode} onChange={e => setForm(old => ({ ...old, tax_mode: e.target.value as 'intra' | 'inter' }))}><option value="intra">Within state · CGST + SGST</option><option value="inter">Other state · IGST</option></SelectField><SelectField label="Payment status" value={form.payment_status} onChange={e => setForm(old => ({ ...old, payment_status: e.target.value as Bill['payment_status'], ...(e.target.value === 'unpaid' ? { payment_date: '', payment_method: null, amount_received: '' } : {}) }))}><option value="unpaid">Unpaid</option><option value="partial">Partially paid</option><option value="paid">Paid</option></SelectField>{form.payment_status !== 'unpaid' && <><Field label="Payment date" type="date" min={form.bill_date} value={form.payment_date} onChange={e => setForm(old => ({ ...old, payment_date: e.target.value }))} /><SelectField label="Payment method" value={form.payment_method || ''} onChange={e => setForm(old => ({ ...old, payment_method: (e.target.value || null) as Bill['payment_method'] }))}><option value="">Not recorded</option><option value="cash">Cash</option><option value="upi">UPI</option><option value="card">Card</option><option value="bank_transfer">Bank transfer</option><option value="cheque">Cheque</option><option value="other">Other</option></SelectField>{form.payment_status === 'partial' ? <Field label="Amount received" required type="number" min="0.01" step="0.01" value={form.amount_received} onChange={e => setForm(old => ({ ...old, amount_received: e.target.value }))} hint="How much the customer has paid against this bill so far." /> : <Field label="Amount received" type="number" value={String(received)} readOnly hint="The whole bill is paid." />}<Field label="Remaining" type="number" value={String(remaining)} readOnly hint={form.payment_status === 'paid' ? 'Nothing is owed on this bill.' : 'What the customer still has to pay.'} /></>}</div></Card>
+    <Card className="section-card"><div className="section-heading"><span className="section-number">02</span><div><h2>Bill details</h2><p>Financial year is derived from the bill date.</p></div></div><div className="form-grid"><Field label="Bill number" required maxLength={64} readOnly={Boolean(derivedNumber)} hint={numberHint} value={shownNumber} onChange={e => { setNumberChosen(true); setForm(old => ({ ...old, bill_number: e.target.value })) }} /><DateField label="Bill date" required value={form.bill_date} onChange={v => setForm(old => ({ ...old, bill_date: v }))} /><Field label="Financial year" value={financialYear(form.bill_date)} readOnly /><Field label="Place of supply" value={form.place_of_supply} onChange={e => setForm(old => ({ ...old, place_of_supply: e.target.value }))} /><SelectField label="Tax type" value={form.tax_mode} onChange={e => setForm(old => ({ ...old, tax_mode: e.target.value as 'intra' | 'inter' }))}><option value="intra">Within state · CGST + SGST</option><option value="inter">Other state · IGST</option></SelectField><SelectField label="Payment status" value={form.payment_status} onChange={e => setForm(old => ({ ...old, payment_status: e.target.value as Bill['payment_status'], ...(e.target.value === 'unpaid' ? { payment_date: '', payment_method: null, amount_received: '' } : {}) }))}><option value="unpaid">Unpaid</option><option value="partial">Partially paid</option><option value="paid">Paid</option></SelectField>{form.payment_status !== 'unpaid' && <><DateField label="Payment date" value={form.payment_date} onChange={v => setForm(old => ({ ...old, payment_date: v }))} /><SelectField label="Payment method" value={form.payment_method || ''} onChange={e => setForm(old => ({ ...old, payment_method: (e.target.value || null) as Bill['payment_method'] }))}><option value="">Not recorded</option><option value="cash">Cash</option><option value="upi">UPI</option><option value="card">Card</option><option value="bank_transfer">Bank transfer</option><option value="cheque">Cheque</option><option value="other">Other</option></SelectField>{form.payment_status === 'partial' ? <Field label="Amount received" required type="number" min="0.01" step="0.01" value={form.amount_received} onChange={e => setForm(old => ({ ...old, amount_received: e.target.value }))} hint="How much the customer has paid against this bill so far." /> : <Field label="Amount received" type="number" value={String(received)} readOnly hint="The whole bill is paid." />}<Field label="Remaining" type="number" value={String(remaining)} readOnly hint={form.payment_status === 'paid' ? 'Nothing is owed on this bill.' : 'What the customer still has to pay.'} /></>}</div></Card>
     <Card className="section-card"><div className="section-heading"><span className="section-number">03</span><div><h2>Delivery challans</h2><p>The outward challans this bill pays for, and the customer's own challan numbers.</p></div></div>
       <div className="field"><span>Customer DC number</span><input aria-label="Customer DC number" placeholder="e.g. 500, 503" maxLength={64} value={customerDcNumbers} onChange={e => setCustomerDcManual(e.target.value)} /><small>Your customer's own challan numbers. They are filled in from the challans below; type or change them yourself for a bill raised by hand.</small></div>
       {selectedDcs.length > 0 && (
-        <div className="selected-entity"><strong>{selectedDcs.map(dc => dc.dc_number).join(', ')}</strong><small>{selectedDcs.length === 1 ? '1 challan' : `${selectedDcs.length} challans`} linked to this bill</small><Button variant="ghost" onClick={() => { setSelectedDcs([]); setForm(old => ({ ...old, items: old.items.filter(item => !item.source_dc_id) })) }}>Clear</Button></div>
+        <>
+          <div className="selected-entity"><strong>{selectedDcs.map(dc => dc.dc_number).join(', ')}</strong><small>{selectedDcs.length === 1 ? '1 challan' : `${selectedDcs.length} challans`} linked to this bill</small><Button variant="ghost" onClick={() => { setSelectedDcs([]); setLinkedByDc({}); setForm(old => ({ ...old, items: old.items.filter(item => !item.source_dc_id) })) }}>Clear</Button></div>
+          {selectedDcs.map(dc => {
+            const bills = linkedByDc[dc.dc_id] ?? null
+            return (
+              <div key={dc.dc_id} className="linked-bills">
+                {bills === null ? (
+                  <small className="muted">{dc.dc_number}: loading linked bills…</small>
+                ) : bills.length === 0 ? (
+                  <small className="muted">{dc.dc_number}: no bill is linked to this challan yet.</small>
+                ) : (
+                  <>
+                    <small className="muted"><strong>{dc.dc_number}</strong> · {bills.length} bill{bills.length === 1 ? '' : 's'} already linked:</small>
+                    <ul className="plain-list">
+                      {bills.map(bill => (
+                        <li key={bill.bill_id}>
+                          <Link to={`/bills/${bill.bill_id}`}>{bill.bill_number}</Link>
+                          <span className="muted"> · {displayDate(bill.bill_date)} · {bill.payment_status} · ₹{Number(bill.grand_total).toFixed(2)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )
+          })}
+        </>
       )}
       {form.customer_id ? (
         optionsLoading ? <Loading label="Loading challans..." /> : challanOptions.length === 0 ? (
           <p className="muted">No outward challan of this customer has anything dispatched on it yet. You can still raise the bill by hand and type the customer DC number above.</p>
         ) : (
-          <div className="choices">{challanOptions.map(option => {
+          <div className="choices">{filteredChallanOptions.map(option => {
             const on = selectedDcs.some(dc => dc.dc_id === option.dc_id)
             return (
               <button key={option.dc_id} type="button" aria-pressed={on} onClick={() => void toggleDc(option)}>
@@ -580,7 +833,7 @@ export function BillForm({ source = 'manual', initial, ocrJobId, existingAttachm
         challan; <strong>every rate is yours to enter</strong> &mdash; a delivery challan records what
         moved, not what it cost. Edit any line, or remove one you are not billing.
       </p>
-    )}{form.items.map((item, index) => <div className="item-row" key={index}><div className="item-header"><div><strong>Item {index + 1}</strong>{item.source_dc_id && <small className="muted"> · from {selectedDcs.find(dc => dc.dc_id === item.source_dc_id)?.dc_number ?? 'a challan'}</small>}</div><Button variant="ghost" aria-label={`Remove item ${index + 1}`} disabled={form.items.length <= 1} onClick={() => setForm(old => ({ ...old, items: old.items.filter((_, i) => i !== index) }))}><Trash2 size={16} /></Button></div><div className="form-grid item-fields"><div className="product-input"><Field label="Product name" required value={item.product_name} onChange={e => updateItem(index, 'product_name', e.target.value)} />{productQuery?.index === index && productMatches.length > 0 && <div className="product-suggestions">{productMatches.map(p => <button key={p.id} type="button" onClick={() => selectProduct(index, p)}>{p.name} <small>{p.product_code || ''}</small></button>)}</div>}</div><Field label="HSN" value={item.hsn_code || ''} onChange={e => updateItem(index, 'hsn_code', e.target.value)} /><Field label="Qty" type="number" required min="0.001" step="0.001" value={item.quantity} onChange={e => updateItem(index, 'quantity', e.target.value)} /><Field label="Unit" value={item.unit} onChange={e => updateItem(index, 'unit', e.target.value)} /><Field label="Rate (₹)" type="number" required min="0" step="0.0001" value={item.rate} onChange={e => updateItem(index, 'rate', e.target.value)} /><Field label="Discount (₹)" type="number" min="0" step="0.01" value={item.discount} onChange={e => updateItem(index, 'discount', e.target.value)} /><Field label="GST (%)" type="number" min="0" max="100" step="0.01" value={item.gst_rate} onChange={e => updateItem(index, 'gst_rate', e.target.value)} /><Field label="Cess rate (%)" type="number" min="0" max="1000" step="0.01" value={item.cess_rate ?? '0'} onChange={e => updateItem(index, 'cess_rate', e.target.value)} /><Field label="Fixed cess (₹)" type="number" min="0" step="0.01" value={item.cess_amount ?? '0'} onChange={e => updateItem(index, 'cess_amount', e.target.value)} /></div></div>)}<Button variant="secondary" onClick={() => setForm(old => ({ ...old, items: [...old.items, itemEmpty()] }))} disabled={form.items.length >= 200}><Plus size={16} /> Add item</Button></Card>
+    )}{form.items.map((item, index) => <div className="item-row" key={index}><div className="item-header"><div><strong>Item {index + 1}</strong>{item.source_dc_id && <small className="muted"> · from {selectedDcs.find(dc => dc.dc_id === item.source_dc_id)?.dc_number ?? 'a challan'}{item.qty_billed !== undefined ? ` · ${item.qty_billed} already billed` : ''}{item.available_to_bill !== undefined ? ` · ${item.available_to_bill} left to bill on this challan` : ''}</small>}</div><Button variant="ghost" aria-label={`Remove item ${index + 1}`} disabled={form.items.length <= 1} onClick={() => setForm(old => ({ ...old, items: old.items.filter((_, i) => i !== index) }))}><Trash2 size={16} /></Button></div><div className="form-grid item-fields"><div className="product-input"><div className="product-field-wrap"><Field label="Product code" value={item.product_code ?? ''} onChange={e => { updateItem(index, 'product_code', e.target.value); setProductQuery({ index, value: e.target.value, field: 'product_code' }) }} />{productQuery?.index === index && productQuery.field === 'product_code' && productQuery.value.trim().length >= 2 && <div className="product-suggestions">{productMatches.map(p => <button key={p.id} type="button" onClick={() => selectProduct(index, p)}><strong>{p.product_code || p.name}</strong>{p.product_code && <small>{p.name}</small>}</button>)} {organization?.role !== 'viewer' && !isExactProductMatch(productQuery.value, productMatches) && <button type="button" className="product-create-new" onClick={() => setCreateFor({ index, value: productQuery.value.trim() })}>Create "{productQuery.value.trim()}" <small>add to catalog</small></button>}</div>}</div><div className="product-field-wrap"><Field label="Product name" required value={item.product_name} onChange={e => updateItem(index, 'product_name', e.target.value)} />{productQuery?.index === index && productQuery.field === 'product_name' && productQuery.value.trim().length >= 2 && <div className="product-suggestions">{productMatches.map(p => <button key={p.id} type="button" onClick={() => selectProduct(index, p)}><strong>{p.product_code || p.name}</strong>{p.product_code && <small>{p.name}</small>}</button>)}{organization?.role !== 'viewer' && !isExactProductMatch(productQuery.value, productMatches) && <button type="button" className="product-create-new" onClick={() => setCreateFor({ index, value: productQuery.value.trim() })}>Create "{productQuery.value.trim()}" <small>add to catalog</small></button>}</div>}</div></div><Field label="HSN" value={item.hsn_code || ''} onChange={e => updateItem(index, 'hsn_code', e.target.value)} /><Field label="Qty" type="number" required min="0.001" step="0.001" max={item.available_to_bill !== undefined ? item.available_to_bill : undefined} value={item.quantity} onChange={e => updateItem(index, 'quantity', e.target.value)} /><Field label="Unit" value={item.unit} onChange={e => updateItem(index, 'unit', e.target.value)} /><Field label="Rate (₹)" type="number" required min="0" step="0.0001" value={item.rate} onChange={e => updateItem(index, 'rate', e.target.value)} /><Field label="Discount (₹)" type="number" min="0" step="0.01" value={item.discount} onChange={e => updateItem(index, 'discount', e.target.value)} /><Field label="GST (%)" type="number" min="0" max="100" step="0.01" value={item.gst_rate} onChange={e => updateItem(index, 'gst_rate', e.target.value)} /><Field label="Cess rate (%)" type="number" min="0" max="1000" step="0.01" value={item.cess_rate ?? '0'} onChange={e => updateItem(index, 'cess_rate', e.target.value)} /><Field label="Fixed cess (₹)" type="number" min="0" step="0.01" value={item.cess_amount ?? '0'} onChange={e => updateItem(index, 'cess_amount', e.target.value)} /></div></div>)}<Button variant="secondary" onClick={() => setForm(old => ({ ...old, items: [...old.items, itemEmpty()] }))} disabled={form.items.length >= 200}><Plus size={16} /> Add item</Button></Card>
     <Card className="section-card"><div className="section-heading"><span className="section-number">05</span><div><h2>Original & notes</h2><p>Keep the physical source for future reference.</p></div></div><DocumentPicker file={file} disabled={busy} onFile={selected => { setFile(selected); setFileError('') }} onRemove={() => { setFile(null); setFileError('') }} onError={setFileError} hint="Photograph the paper bill or drop a PDF · Max 10 MB" />{fileError && <p role="alert" className="error-box top-gap">{fileError}</p>}<TextArea label="Notes" rows={3} value={form.notes} onChange={e => setForm(old => ({ ...old, notes: e.target.value }))} /></Card>
-  </div><aside className="editor-aside"><Card className="summary-card"><div className="eyebrow">LIVE CALCULATION</div><h2>Bill summary</h2><dl><div><dt>Subtotal</dt><dd>{money(preview.subtotal)}</dd></div><div><dt>Discount</dt><dd>−{money(preview.discount)}</dd></div><div><dt>Taxable amount</dt><dd>{money(preview.taxable)}</dd></div>{form.tax_mode === 'intra' ? <><div><dt>CGST</dt><dd>{money(preview.cgst)}</dd></div><div><dt>SGST</dt><dd>{money(preview.sgst)}</dd></div></> : <div><dt>IGST</dt><dd>{money(preview.igst)}</dd></div>}{preview.cess > 0 && <div><dt>Cess</dt><dd>{money(preview.cess)}</dd></div>}<div className="summary-total"><dt>Grand total</dt><dd>{money(preview.total)}</dd></div></dl><p className="muted">Final totals are recalculated in the database on save.</p>{error && <div role="alert" className="error-box">{error}{duplicates.map(d => <div key={d.bill_id}><Link to={`/bills/${d.bill_id}`} target="_blank" rel="noopener noreferrer">View existing {d.bill_number} ↗</Link></div>)}</div>}<Button className="full-button" disabled={busy} onClick={() => void save()}>{busy ? 'Saving...' : id ? 'Save changes' : source === 'ocr' ? 'Confirm & save' : 'Save bill'}</Button>{duplicates.length > 0 && <Button className="full-button top-gap" variant="secondary" disabled={busy} onClick={() => { if (window.confirm('Save this bill even though a possible duplicate exists?')) void save(true) }}>Save anyway</Button>}</Card></aside></div>{creatingCustomer && <CustomerForm onClose={() => setCreatingCustomer(false)} onSaved={customer => { setForm(old => ({ ...old, customer_id: customer.id })); setCreatingCustomer(false) }} />}</>
+  </div><aside className="editor-aside"><Card className="summary-card"><div className="eyebrow">LIVE CALCULATION</div><h2>Bill summary</h2><dl><div><dt>Subtotal</dt><dd>{rupeeDisplay(preview.subtotal)}</dd></div><div><dt>Discount</dt><dd>−{rupeeDisplay(preview.discount)}</dd></div><div><dt>Taxable amount</dt><dd>{rupeeDisplay(preview.taxable)}</dd></div>{form.tax_mode === 'intra' ? <><div><dt>CGST</dt><dd>{rupeeDisplay(preview.cgst)}</dd></div><div><dt>SGST</dt><dd>{rupeeDisplay(preview.sgst)}</dd></div></> : <div><dt>IGST</dt><dd>{rupeeDisplay(preview.igst)}</dd></div>}{preview.cess > 0 && <div><dt>Cess</dt><dd>{rupeeDisplay(preview.cess)}</dd></div>}<div className="summary-total"><dt>Grand total</dt><dd>{rupeeDisplay(preview.total)}</dd></div></dl><p className="muted">Final totals are recalculated in the database on save.</p>{error && <div role="alert" className="error-box">{error}{duplicates.map(d => <div key={d.bill_id}><Link to={`/bills/${d.bill_id}`} target="_blank" rel="noopener noreferrer">View existing {d.bill_number} ↗</Link></div>)}</div>}<Button className="full-button" disabled={busy} onClick={() => void save()}>{busy ? 'Saving...' : id ? 'Save changes' : source === 'ocr' ? 'Confirm & save' : 'Save bill'}</Button>{duplicates.length > 0 && <Button className="full-button top-gap" variant="secondary" disabled={busy} onClick={() => { if (window.confirm('Save this bill even though a possible duplicate exists?')) void save(true) }}>Save anyway</Button>}</Card></aside></div>{creatingCustomer && <CustomerForm onClose={() => setCreatingCustomer(false)} onSaved={customer => { setForm(old => ({ ...old, customer_id: customer.id })); setCreatingCustomer(false) }} />}{createFor && organization && <QuickCreateProduct initialName={createFor.value} initialCode={createFor.value} organizationId={organization.id} onClose={() => setCreateFor(null)} onCreated={product => { selectProduct(createFor.index, product); setCreateFor(null) }} />}</>
 }

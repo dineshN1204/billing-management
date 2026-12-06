@@ -12,8 +12,8 @@ an external service.
 | --- | --- | --- |
 | Email/password sign-in and sign-up | A | Neon Auth via `SupabaseAuthAdapter` |
 | Session restoration on refresh | A | `AuthProvider` reads the session on mount; the session gate lives inside the router so the URL always matches the screen |
-| Expired-session recovery | A | `recoveringFetch` in `src/lib/db.ts` re-reads the token and replays the failed request; a 15-minute token no longer leaves a tab broken until a manual reload |
-| Background token keep-alive | A | Every 10 min, plus on `visibilitychange` |
+| Expired-session recovery | A | `recoveringFetch` in `src/lib/db.ts` re-reads the token and replays the failed request; the 24-hour token no longer leaves a tab broken until a manual reload |
+| Background token keep-alive | A | Every 4 h, plus on `visibilitychange` |
 | Sign out | A | Always re-reads the session afterwards, so a rejected sign-out cannot leave the UI stuck |
 | Route protection | A | `RequireSession` wraps every protected route |
 | **Role change** | A | Migration `0020`, admin-only, audit-logged |
@@ -36,7 +36,7 @@ an external service.
 | Product / service master | A | Code, HSN, unit, default rate, GST rate |
 | HSN on bill lines | A | Validated `^[0-9]{2,8}$` on both the product form and the bill form |
 | Invoice entry | A | Number, date, customer, place of supply, tax mode, line items |
-| **Bill number carries the challan's serial** | A | Migration 0037. A bill raised from an outward challan is numbered `2026-27/0020`, the same serial the challan carries, and the field is locked. A bill raised by hand takes the next free number in the financial year, and the field stays editable |
+| **Bill number carries the challan's serial** | A | Migrations 0037/0061/0065/0073. A bill raised from an outward challan `KI/OUT/26-27/0020` is numbered `KI/BILL/26-27/0020`, the same serial the challan carries, and the field is locked. A bill raised by hand takes the next free number in the financial year, and the field stays editable. Prefix, segment and padding are configurable on the Bill settings page. When one DC is billed across several bills, each bill keeps the same serial with a suffix: `0032`, `0032-1`, `0032-2` — the suffix is computed from bills already linked to the same DC(s) (migration 0073). |
 | Intra-state CGST + SGST | A | `taxable × rate ÷ 200` each, per line, rounded half-up to 2dp |
 | Inter-state IGST | A | `taxable × rate ÷ 100` |
 | Discount | A | Flat ₹ per line; refused if it exceeds the **rounded** line value, matching the server |
@@ -49,11 +49,16 @@ an external service.
 | **A bill is found by the number of the challan it pays for** | A | Migration 0037, `bill_ids_for_dc_number`. Searching a serial answers with the inward challan, the outward challan and the bill |
 | **Bill edit no longer clobbers provenance** | A | `source_type` / `verification_status` omitted on update |
 | Optimistic concurrency | A | `expected_version` on update; `VERSION_CONFLICT` reported |
-| Invoice search, filter, pagination | A | By number, payment status, financial year |
+| Invoice search, filter, pagination | A | By number, payment status, financial year, customer (dropdown), and date range (From/To). CSV export of the filtered result set. |
+| Product suggestions on bill lines | A | Product code searches product codes; product name searches names. Suggestions appear under the field being typed and close when clicking outside. |
+| Customer DC number search on bill lines | A | Typing in the Customer DC number field filters the outward challan list by matching customer DC numbers, so operators can find a challan without scrolling. |
+| Per-line machining operations | A | Each line on a machining result now has its own Operation (CNC/VMC/Manual/Grinding/EDM/Other), Operator, and Inspector fields, so one part number can produce multiple result rows with different operations (e.g. CNC + VMC for the same part). Remaining quantity is recalculated per line. The on-screen preview and PDF download reflect per-line values before saving, so typed CNC/VMC/Grind selections and quantities match what gets recorded. |
 | CSV export | A | Bills, customers, products; formula-injection safe |
 | OCR scan of a paper bill | B | Upload → OCR function → review. **No polling**: the job is re-read once, so a slow backend still reads `queued` until reload |
 | **Bill import from CSV** | B | Real implementation, 43 unit tests. Not yet exercised against a live database |
 | **Partial payments / allocations** | B | Migration 0038: a bill carries the amount received, and the remaining is the database's own figure. A partly paid bill without an amount is refused. **Allocations across bills, and a history of payments, are not built** — see KNOWN_ISSUES §31 |
+| **Multi-bill per DC, partial billing** | A | Migration 0071: each DC line carries `qty_billed`, so one challan can be billed across several bills. Available to bill per line is `qty_dispatched − qty_billed`, enforced in `bill_dc_lines` under row lock. Line-level links in `bill_dc_line_links`. Sum of all bills for a DC line equals `qty_dispatched` when complete. |
+| **Machining remaining respects remaining_quantity** | A | Migration 0072: `dc_inward_line_unmachined` now also returns the `remaining_quantity` from the most recent machining result, so a line with material still left to machine is always offered for a continuation result even when `accepted_qty − accounted` reads zero. |
 | **Credit notes / bill cancellation** | E | `soft_delete_bill` and `restore_bill` exist in the database and are wired to no screen |
 | **Finalized-bill lock** | E | A finalized invoice can still be edited in place |
 | **Outstanding ageing / customer statement** | E | |
@@ -80,6 +85,7 @@ The rule the module is built on: **physical receipt is not quality acceptance.**
 | Accepted / rejected / pending quantities | A |
 | Rejection reason (configurable list, not an enum) | A |
 | Attachments, remarks, created by / approved by | A |
+| **DC number** — offered on the form as the next free number, editable at creation and afterwards, to record an older challan's number or correct it later | A — added 2026-11, migrations 0066/0067/0068 |
 
 ### Outward self DC
 
@@ -94,6 +100,16 @@ Customer, GSTIN, delivery address, number and date, PO / customer reference,
 items, dispatch, transport, expected delivery, acknowledgement, received and
 pending quantity, remarks, attachments — all present.
 
+Numbers (2026-11, migrations 0066/0067/0068): an outward challan that answers an
+inward one keeps the shared serial — the number field is read-only on the form.
+A standalone outward challan offers the next free number, editable to record an
+older challan's number. On a saved challan the number stays editable, so it can
+be corrected after the fact; the change is validated like a typed creation number,
+and editing a finalized challan keeps it finalized. Renumbering an inward challan
+does not rewrite the numbers of outward challans that already mirror it — they
+keep the serial they were saved with (their reference link is by id, so the link
+survives).
+
 Delivery completion (2026-10): the confirmation that the customer took delivery
 was **missing entirely** and is now built. `confirm_delivery` and its browser
 wrapper had existed since `0016`, but no screen called them, so an outward
@@ -103,19 +119,23 @@ challan reached `dispatched` and stopped there. It now records per line:
 | --- | --- |
 | Dispatch, with the eligible balance enforced in the database | A |
 | Part-delivery per line (`qty_dispatched` / `qty_delivered`) | A — added 2026-10, migration 0025 |
-| Status derived from the lines: `dispatched` / `partially_delivered` / `delivered` | A — added 2026-10, migration 0025 |
-| Dispatch reopens a delivered challan when material remains | A — added 2026-10, migration 0042 |
+| Status derived from the lines: `dispatched` / `partially_delivered` / `delivered` | A — added 2026-10, migration 0025; `delivered` also requires linked machining to have no remaining (migration 0070) |
+| Dispatch reopens a delivered challan when material remains | A — added 2026-10, migration 0042; frontend buttons no longer hidden on `delivered` |
 | Proof of delivery reference, receiver name, delivered-at | A — added 2026-10, migration 0025 |
 | Proof of delivery required to close the challan | A — enforced in `confirm_delivery` |
 | Delivery confirmation shown on screen, on the printed challan and in the PDF | A — added 2026-10 |
 | Outstanding dispatched / delivered / outstanding on the pending-delivery report | A — added 2026-10, migration 0025 |
 | Customer acknowledgement sent to the customer by email | E |
+| Simple outward DC delivered straight from `issued` — confirm delivery is the goods-out step, no machining or dispatch | A — migration 0081 |
 
-**Delivery confirmation moves no material.** Stock leaves at dispatch;
-`confirm_delivery` never touches `qty_dispatched`. It records arrival at the
-customer, which is a fact about the paperwork rather than a second movement of
-goods. Re-deducting on delivery would halve every finished-stock balance. There
-is a database test (`14d10`) that pins this.
+**How stock moves depends on the challan.** For a job-work outward DC (lines linked
+to an inward challan), stock leaves at dispatch and `confirm_delivery` never
+touches `qty_dispatched` — it only records the customer's acknowledgement. For a
+simple outward DC (no job-work lines, nothing dispatched yet), confirm delivery
+*is* the goods-out step: it writes both `qty_dispatched` and `qty_delivered`,
+enforces the finished-stock available balance, and closes the challan when every
+declared quantity has been delivered. There are database tests pinning both paths
+(`14d10` for job work, `14e1` for simple DCs).
 
 ### Inward and outward are linked
 
@@ -158,6 +178,8 @@ OUT-0034 / OUT-0035 (ours, one or many), each line -> source_inward_item_id
 | A bill found by the customer's DC number in the bill list | A — `bill_ids_for_customer_dc` |
 | Every DC number in any report or operations screen opens that challan | A — fixed 2026-10, migration 0032 |
 | The outward picker says how much of each inward line is still un-inspected | A — added 2026-10, migration 0032 |
+| The outward picker shows the product name / description of each inward line, and the outward line carries it onto the PDF and the bill | A — added 2026-11-14, migration 0069 |
+| The material details table lets the operator type the customer's own DC number on every line of an outward challan (labelled "Customer DC"), so a direct outward with no inward reference still carries the reference the customer will match; inherited from the linked line on an outward that answers an inward | A — added 2026-11-14 |
 | Machining result filed against the correct inward line | A — fixed 2026-10; it was always filed against line one |
 | Batch machining results for all lines at once (multi-line DCs, atomic, no partial saves) | B — frontend wired to `record_machining_batch` (migration 0043); all job-work lines shown in one form, input per line derived from the database, submit disabled until every required line reconciles |
 | Machining input pre-filled from the inward accepted quantity | A |
@@ -199,24 +221,24 @@ Both a line-level figure and a rollup to the challan are returned, and neither
 is written anywhere, so neither can drift out of step with the quantities.
 
 **The register shows it too.** Migration 0040 brought the job status to the
-challan register, beside the receipt status and with a filter of its own. It
-was added rather than substituted: the receipt column reads `issued` on every
-inward challan and always will, because it is the material arriving at our
-gate, and a challan awaiting inspection is issued but not yet judged. The two
-columns answer two different questions, which is why the search page has always
-shown them side by side. An outward challan has no job status - it is its own
-delivery - so that column reads as an em dash there, and the outward register
-does not carry the column at all.
+challan register. The inward register now shows a single **Status** column
+reading the job status — *Work in process* once an outward challan exists for
+the inward one, and *Delivered* once its outward challan is marked delivered —
+with a filter of its own. The receipt status (`issued`, material arrived at the
+gate) is no longer shown on the inward register; the two answers were being
+conflated on screen. An outward challan has no job status - it is its own
+delivery - so its **Status** column reads *Partially Delivered* or *Delivered*,
+and the outward register does not carry a job-status column at all.
 
 ### The job-work chain (added 2026-10-21)
 
 | Capability | Status |
 | --- | --- |
-| An outward challan that answers an inward one takes the same serial | A — migration 0035. Inward `KI/IN/2026-27/0012` is answered by `KI/OUT-C/2026-27/0012`; a second outward for the same inward is `0012-2` |
+| An outward challan that answers an inward one takes the same serial | A — migrations 0035/0099. The first outward answering an inward `KI/IN/26-27/0012` is numbered `KI/OUT/26-27/0012`; a continuation outward for the same inward takes the next number in the shared sequence (`0013`), not a `0012-2` suffix |
 | The inward challan names the outward one, and the outward names the inward | A — the header reference and the per-line source link |
 | A challan that names an inward may not draw a line from another one | A — refused by the database, because the number would be a lie |
 | The inward challan reads *Work in process* the moment the outward is raised | A — derived, not stored |
-| **Create outward DC** on an inward challan, once it is received and inspected | A — the button is disabled until every line has been judged |
+| **Create outward DC** on an inward challan, once it is received and inspected | A — the button is disabled once the job reads *Delivered* |
 | The outward form opens with the inward's lines and the customer's challan numbers | A |
 | A bill names the outward challans it pays for, several at once | A — migration 0036, `bill_dc_links` |
 | A bill carries the customer's own challan number, typed by hand | A — for a bill raised without a challan |
@@ -230,8 +252,9 @@ convention.
 
 | Rule | Status |
 | --- | --- |
-| A bill raised from an outward challan carries that challan's serial: the outward `KI/OUT-C/2026-27/0020` is billed `2026-27/0020` | A — the number is made by the database and the field is locked, so it cannot be typed wrong |
-| The number is the financial year and the serial, and nothing else — no `KI/` prefix, no `IN` / `OUT-C` segment | A |
+| A bill raised from an outward challan carries that challan's serial: the outward `KI/OUT/26-27/0020` is billed `KI/BILL/26-27/0020` | A — the number is made by the database and the field is locked, so it cannot be typed wrong |
+| The number is prefix / segment / financial year / serial, configurable per workspace on the Bill settings page; the default is prefix `KI`, segment `BILL`, padding 4, with a short financial year e.g. `26-27` | A — the serial is still the challan's, so the same job wears the bill's own shape |
+| The financial year on the number is the bill's own, so the number and the "Financial year" line on the invoice cannot disagree | A |
 | The financial year on the number is the bill's own, so the number and the "Financial year" line on the invoice cannot disagree | A |
 | A bill covering several challans carries the lowest serial among them | A — and the bill is found by any of the others, because it is linked to them |
 | A bill raised by hand takes the next free number in the financial year, and the field stays editable | A — so a paper invoice's own number can be typed as printed |
@@ -242,8 +265,8 @@ convention.
 | An invoice that has gone out is never renumbered | A — the migration renames nothing, and an edit keeps the number the bill was saved with |
 
 **What it buys.** One search answers a whole job. Typing `0020` into the
-search box returns the inward challan `KI/IN/2026-27/0020`, the outward
-challan `KI/OUT-C/2026-27/0020` and the bill `2026-27/0020`, because all three
+search box returns the inward challan `KI/IN/26-27/0020`, the outward
+challan `KI/OUT/26-27/0020` and the bill `26-27/0020`, because all three
 carry the same serial and no unrelated document can carry it.
 
 **The cost.** A number is never given out twice. A manual bill whose number is
@@ -344,7 +367,8 @@ taken.
 | --- | --- |
 | Unified business-partner model | A |
 | Party-type classification | A |
-| Credit limit, payment terms | B | Stored and displayed; **not enforced** on bill creation |
+| Credit limit | B | Stored and displayed; **not enforced** on bill creation |
+| Payment terms | A | Per-organization default (Settings, default 45 days) plus a per-customer override (customer form/profile). Bills past their deadline are flagged overdue across Dashboard, Outstanding, and Bills (migration 0060, 0064) |
 | Outstanding per party | B | Derived from what is owed — the bill total less what has been received (migration 0038) |
 | Transaction history | A |
 | Active/inactive | A | `deleted_at`, soft delete only |
@@ -375,6 +399,7 @@ taken.
 | DC dashboard | A |
 | Date-ranged reports with filters | A |
 | Outstanding report | B — shows a total, and counts **what is owed** rather than what was invoiced (migration 0038); no ageing |
+| Overdue report | A — `?overdue=1` on Outstanding lists bills whose payment deadline (per-customer or org default) has passed, with deadline and days overdue (migration 0060, 0064) |
 | Customer statement | E |
 | Supplier / vendor statement | E |
 | 25+ DC reports | A |

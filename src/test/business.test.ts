@@ -9,9 +9,9 @@ describe('business rules', () => {
     expect(isValidGstin('33 abcde 1234 f 1 z 5')).toBe(true)
     expect(isValidGstin('')).toBe(false)
   })
-  it('uses April to March financial years', () => {
-    expect(financialYear('2026-03-31')).toBe('2025-26')
-    expect(financialYear('2026-04-01')).toBe('2026-27')
+  it('uses April to March financial years, in the short form', () => {
+    expect(financialYear('2026-03-31')).toBe('25-26')
+    expect(financialYear('2026-04-01')).toBe('26-27')
   })
   it('calculates intra-state and inter-state taxes from the discounted amount', () => {
     expect(calculateBill([item], 'intra')).toMatchObject({ subtotal: 200, discount: 10, taxable: 190, cgst: 17.1, sgst: 17.1, total: 224.2 })

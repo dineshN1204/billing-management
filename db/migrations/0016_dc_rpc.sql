@@ -77,7 +77,6 @@ immutable
 as $$
   select case p_dc_type
     when 'inward' then 'IN'
-    when 'outward_self' then 'OUT-S'
     when 'outward_customer' then 'OUT-C'
     when 'material_return' then 'RET'
   end;
@@ -144,7 +143,6 @@ begin
   insert into public.dc_settings (organization_id, dc_type, prefix, segment_code, padding)
   values
     (p_org, 'inward', 'KI', 'IN', 4),
-    (p_org, 'outward_self', 'KI', 'OUT-S', 4),
     (p_org, 'outward_customer', 'KI', 'OUT-C', 4),
     (p_org, 'material_return', 'KI', 'RET', 4)
   on conflict (organization_id, dc_type) do nothing;
@@ -657,15 +655,16 @@ begin
     end if;
 
     insert into public.dc_items (
-      organization_id, dc_id, line_no, product_id, part_number, customer_part_number,
+      organization_id, dc_id, line_no, product_id, part_number, customer_part_number, customer_dc_number,
       description, drawing_number, drawing_revision, batch_lot_no, heat_no, material_grade,
-      unit, supply_source, declared_qty, processing_operation, ordered_qty,
-      source_inward_item_id, material_owner_id, production_order_id, storage_location, item_remarks
+      unit, supply_source, declared_qty, received_qty, processing_operation, ordered_qty,
+      source_inward_item_id, material_owner_id, production_order_id, storage_location, item_remarks, rejected_qty, rejection_reason
     ) values (
       p_org, v_dc_id, v_ord,
       app_private.parse_uuid(v_elem -> 'product_id', 'product_id', false),
       v_part,
       app_private.parse_text(v_elem -> 'customer_part_number', 'customer_part_number', false, 64),
+      app_private.parse_text(v_elem -> 'customer_dc_number', 'customer_dc_number', false, 64),
       app_private.parse_text(v_elem -> 'description', 'description', false, 500),
       app_private.parse_text(v_elem -> 'drawing_number', 'drawing_number', false, 64),
       app_private.parse_text(v_elem -> 'drawing_revision', 'drawing_revision', false, 32),
@@ -675,13 +674,16 @@ begin
       coalesce(app_private.parse_text(v_elem -> 'unit', 'unit', true, 32), 'NOS'),
       v_source,
       app_private.parse_numeric(v_elem -> 'declared_qty', 'declared_qty', false, 3, 0, 99999999),
+      app_private.parse_numeric(v_elem -> 'declared_qty', 'declared_qty', false, 3, 0, 99999999),
       app_private.parse_text(v_elem -> 'processing_operation', 'processing_operation', false, 120),
       app_private.parse_numeric(v_elem -> 'ordered_qty', 'ordered_qty', false, 3, 0, 99999999),
       app_private.parse_uuid(v_elem -> 'source_inward_item_id', 'source_inward_item_id', false),
       app_private.parse_uuid(v_elem -> 'material_owner_id', 'material_owner_id', false),
       app_private.parse_uuid(v_elem -> 'production_order_id', 'production_order_id', false),
       app_private.parse_text(v_elem -> 'storage_location', 'storage_location', false, 120),
-      app_private.parse_text(v_elem -> 'item_remarks', 'item_remarks', false, 500)
+      app_private.parse_text(v_elem -> 'item_remarks', 'item_remarks', false, 500),
+      app_private.parse_numeric(v_elem -> 'rejected_qty', 'rejected_qty', false, 3, 0, 99999999),
+      app_private.parse_text(v_elem -> 'rejection_reason', 'rejection_reason', false, 200)
     );
   end loop;
 
@@ -1862,7 +1864,7 @@ begin
       updated_at = now()
   where s.organization_id = v_org
     and s.dc_type = app_private.parse_enum(payload -> 'dc_type', 'dc_type',
-      array['inward', 'outward_self', 'outward_customer', 'material_return'], null);
+      array['inward', 'outward_customer', 'material_return'], null);
 
   return (select to_jsonb(x) - 'updated_at' from public.dc_settings x
           where x.organization_id = v_org

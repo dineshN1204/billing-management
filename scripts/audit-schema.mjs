@@ -112,8 +112,8 @@ const { rows: billing } = await client.query(`
   where n.nspname = 'public' and p.proname in
     ('save_bill','update_bill','soft_delete_bill','restore_bill','dashboard_summary',
      'report_summary','customer_summary','customer_products','add_organization_member',
-     'set_customer_verification') order by p.proname`)
-const billingExpected = ['save_bill', 'update_bill', 'dashboard_summary', 'report_summary', 'customer_summary', 'customer_products', 'add_organization_member']
+     'set_customer_verification','product_price_history') order by p.proname`)
+const billingExpected = ['save_bill', 'update_bill', 'dashboard_summary', 'report_summary', 'customer_summary', 'customer_products', 'add_organization_member', 'product_price_history']
 for (const name of billingExpected) {
   if (!billing.some(r => r.proname === name)) problems.push(`Billing RPC ${name}() is missing on this branch.`)
 }

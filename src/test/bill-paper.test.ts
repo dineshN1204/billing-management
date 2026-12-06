@@ -38,7 +38,7 @@ const REF = { customerDcNumbers: ['500', '503'], outwardDcNumbers: ['KI/OUT-C/20
 
 const paper = (b: Bill = bill(), items: BillItem[] = [item()], references = REF) =>
   renderToStaticMarkup(
-    createElement(BillPaper, { bill: b, items, company: COMPANY, references }),
+    createElement(BillPaper, { bill: b, items, company: COMPANY, references, paymentTerms: [] }),
   )
 
 describe('Bill document preview', () => {
@@ -63,14 +63,14 @@ describe('Bill document preview', () => {
     )
     expect(html, 'the discount column is missing').toContain('Discount (Rs.)')
     expect(html, 'the discount value is missing').toContain('5,000.00')
-    expect(html, 'the discount total row is missing').toContain('- 5,000.00')
+    expect(html, 'the discount total row is missing').toContain('- Rs. 5,000')
   })
 
   it('omits a delivery-challan reference side that has no value', () => {
     const html = paper(bill(), [item()], { customerDcNumbers: ['500'], outwardDcNumbers: [] })
-    expect(html, 'the customer DC side is missing').toContain('Customer DC')
+    expect(html, 'the customer DC side is missing').toContain('CUSTOMER DC')
     expect(html, 'the customer DC number is missing').toContain('500')
-    expect(html, 'an empty outward DC side was drawn').not.toContain('Outward DC')
+    expect(html, 'an empty outward DC side was drawn').not.toContain('OUTWARD DC')
   })
 
   it('leaves the whole delivery-challan block off a bill with neither', () => {
@@ -106,9 +106,9 @@ describe('Bill document preview', () => {
     expect(html, 'the redundant bill-rule hr was left in the markup').not.toContain('bill-rule')
   })
 
-  it('renders the rate-wise tax summary', () => {
+  it('omits the rate-wise tax summary table (totals still render)', () => {
     const html = paper()
-    expect(html, 'the tax summary is missing').toContain('TAX SUMMARY')
-    expect(html, 'the CGST rate is missing').toContain('18%')
+    expect(html, 'the tax summary table should be removed').not.toContain('TAX SUMMARY')
+    expect(html, 'the grand total is still present').toContain('Grand total')
   })
 })

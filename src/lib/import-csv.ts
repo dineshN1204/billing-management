@@ -207,11 +207,12 @@ export function toNumber(value: string | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null
 }
 
-/** Reads an Indian financial year "2026-27" into its two parts. */
+/** Reads an Indian financial year "2026-27" (or short "26-27") into its two parts. */
 export function parseFinancialYear(value: string): { start: number; end: number } | null {
-  const match = value.trim().match(/^(\d{4})\s*[-/]\s*(\d{2}|\d{4})$/)
+  const match = value.trim().match(/^(\d{2,4})\s*[-/]\s*(\d{2}|\d{4})$/)
   if (!match) return null
-  const start = Number(match[1])
+  const rawStart = Number(match[1])
+  const start = rawStart > 99 ? rawStart : 2000 + rawStart
   const tail = Number(match[2])
   const end = tail > 99 ? tail : 2000 + tail
   return end === start + 1 ? { start, end } : null

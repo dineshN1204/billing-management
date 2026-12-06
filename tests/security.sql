@@ -1296,6 +1296,14 @@ select sec_test.assert_error('09.customer_products_rejects_other_org',
   'authenticated', '11111111-1111-4111-8111-111111111102',
   $$select * from public.customer_products('cccccccc-0000-4000-8000-000000000201'::uuid)$$, 'NOT_FOUND');
 
+select sec_test.assert_error('09.product_price_history_rejects_other_org',
+  'authenticated', '11111111-1111-4111-8111-111111111102',
+  $$select * from public.product_price_history('cccccccc-0000-4000-8000-000000000201'::uuid, 'dddddddd-0000-4000-8000-000000000201'::uuid, null)$$, 'NOT_FOUND');
+
+select sec_test.assert_error('09.product_price_history_rejects_nonexistent',
+  'authenticated', '11111111-1111-4111-8111-111111111102',
+  $$select * from public.product_price_history('99999999-9999-4999-8999-999999999999'::uuid, 'dddddddd-0000-4000-8000-000000000201'::uuid, null)$$, 'NOT_FOUND');
+
 select sec_test.assert_ok('09.dashboard_summary_own_org_allowed',
   'authenticated', '11111111-1111-4111-8111-111111111102',
   $$select public.dashboard_summary('11111111-1111-4111-8111-111111111111'::uuid)
@@ -1615,6 +1623,9 @@ select sec_test.assert_error('11.anonymous_cannot_call_customer_summary',
 
 select sec_test.assert_error('11.anonymous_cannot_call_customer_products',
   'anonymous', null, $$select * from public.customer_products('cccccccc-0000-4000-8000-000000000101'::uuid)$$, '42501');
+
+select sec_test.assert_error('11.anonymous_cannot_call_product_price_history',
+  'anonymous', null, $$select * from public.product_price_history('cccccccc-0000-4000-8000-000000000101'::uuid, 'dddddddd-0000-4000-8000-000000000101'::uuid, null)$$, '42501');
 
 select sec_test.assert_error('11.anonymous_cannot_call_search_organizations',
   'anonymous', null,
