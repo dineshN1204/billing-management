@@ -9,7 +9,7 @@ export default tseslint.config(
     // must not be able to turn `npm run lint` red - a baseline that is red on
     // purpose is a baseline people learn to ignore.
     ignores: [
-      'dist', 'node_modules', 'coverage',
+      'dist', 'node_modules', 'coverage', 'func-build',
       'fix_inspection.ts', 'verify_fix.ts', 'neon.ts', 'hello-world.ts',
     ],
   },
