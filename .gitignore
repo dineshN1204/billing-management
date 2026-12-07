@@ -48,5 +48,8 @@ fix_inspection.ts
 # Generated TypeScript build info.
 tsconfig.tsbuildinfo
 
+# Compiled function output (deployed to Neon Functions, not committed).
+func-build/
+
 # graphify knowledge-graph output (generated diagnostic artifact, not source).
 graphify-out/
