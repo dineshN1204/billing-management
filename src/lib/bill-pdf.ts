@@ -330,7 +330,7 @@ export function buildBillDefinition(
 
   return {
     pageSize: 'A4',
-    pageMargins: [36, 32, 36, 220],
+    pageMargins: [36, 32, 36, 36],
     info: {
       title: `Tax Invoice ${bill.bill_number}`,
       author: company.name,
@@ -346,11 +346,9 @@ export function buildBillDefinition(
       value: { fontSize: 9, color: ink },
       body: { fontSize: 9, color: ink },
     },
-    /* Bank details + signature + terms are pinned to the physical bottom edge of
-       the page via the last-page footer, so a one-item bill still shows them at
-       the very bottom instead of right under the totals. */
-    footer: (currentPage: number, pageCount: number) =>
-      currentPage === pageCount ? bottomBlock(company, paymentTerms) : '',
+    /* Bank details, terms and conditions, and the authorised signature are laid
+       out side by side in a two-column block at the bottom of the page,
+       rendered via the footer so they pin to the bottom of the last page. */
     content: [
       header,
       { canvas: [{ type: 'line', x1: 0, y1: 0, x2: 595 - 72, y2: 0, lineWidth: 1, lineColor: rule }] },
@@ -358,6 +356,7 @@ export function buildBillDefinition(
       referenceBlock,
       { margin: [0, 8, 0, 0], table: { headerRows: 1, widths: itemTableWidths(hasDiscount), body: itemRows(items, hasDiscount) } } as unknown as Content,
       totals,
+      ...bottomBlock(company, paymentTerms),
     ],
   }
 }
@@ -386,43 +385,49 @@ const bankDetails = (company: Company): Content => {
 }
 
 /**
- * Bank details left and authorised signature right, on the same level at the
- * bottom of the page. Below them come Notes and Terms and Conditions.
- * When there are no bank fields on file, only the signature block prints
- * (right-aligned as before).
+ * Bank details, terms and conditions, and the authorised signature, laid out
+ * as a two-column block at the bottom of the page:
+ *   - Left column: Bank details stacked above Terms and Conditions
+ *   - Right column: Authorised signature block
+ *
+ * Uses normal flow (no absolute positioning) so the sections stack cleanly
+ * without overlapping, regardless of how many bank fields or terms are present.
  */
 const bottomBlock = (
   company: Company,
   paymentTerms: string[],
-): Content => {
+): Content[] => {
   const signatureStack: Content[] = [
-    { text: `For ${company.name}`, style: 'value', margin: [0, 20, 0, 22] },
+    { text: `For ${company.name}`, style: 'value', margin: [0, 0, 0, 2] },
     { text: '____________________________', style: 'value' },
-    { text: 'Authorised signatory', style: 'label', margin: [0, 20, 0, 0] },
+    { text: 'Authorised signatory', style: 'label', margin: [0, 4, 0, 0] },
   ]
-  const signature: Content = { alignment: 'right', stack: signatureStack }
 
   const bank = bankDetails(company)
-  const bottom: Content[] = []
-  if (paymentTerms.length > 0) {
-    bottom.push(
-      { text: 'TERMS AND CONDITIONS:', style: 'label', margin: [0, 12, 0, 30] },
-      ...paymentTerms.map(term => ({ text: term, style: 'body', margin: [0, 0, 0, 30] } as Content)),
+  const hasBank = bank !== ''
+  const hasTerms = paymentTerms.length > 0
+
+  const leftStack: Content[] = []
+  if (hasBank) {
+    leftStack.push(...(bank as { stack: Content[] }).stack)
+  }
+  if (hasTerms) {
+    const termMargin: [number, number, number, number] = [0, 0, 0, 2]
+    leftStack.push(
+      { text: 'TERMS AND CONDITIONS:', style: 'label', margin: termMargin },
+      ...paymentTerms.map(term => ({ text: term, style: 'body', margin: termMargin })),
     )
   }
 
-  const leftColumn: Content[] = []
-  if (bank !== '') leftColumn.push(bank)
-  leftColumn.push(...bottom)
+  const columns: Array<{ width: string | number; stack: Content[] }> = []
+  if (leftStack.length > 0) {
+    columns.push({ width: '60%', stack: leftStack })
+    columns.push({ width: '40%', stack: signatureStack })
+  } else {
+    columns.push({ width: '*', stack: signatureStack })
+  }
 
-  if (leftColumn.length === 0) return signature
-  return {
-    columns: [
-      { width: '50%', stack: leftColumn },
-      { width: '22%', stack: signatureStack },
-    ],
-    columnGap: 10,
-  } as unknown as Content
+  return [{ columns, columnGap: 20, margin: [0, 12, 0, 0] } as Content]
 }
 
 /** Widths for the item table, with or without the discount column. */

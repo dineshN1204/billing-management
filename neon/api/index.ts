@@ -7,7 +7,10 @@ import {
   HttpError,
   UUID,
   assertOrganizationPath,
+  assertCsrfToken,
+  assertRateLimit,
   corsHeaders,
+  generateCsrfToken,
   organizationFromObjectPath,
   requireMembership,
   verifyToken,
@@ -89,10 +92,22 @@ app.onError((cause, c) => {
   return c.json({ error: message }, status as 400)
 })
 
-app.get('/health', c => c.json({ ok: true }))
+app.get('/health', c => {
+  assertRateLimit(c, 'general')
+  return c.json({ ok: true })
+})
+
+app.get('/csrf-token', async c => {
+  assertRateLimit(c, 'csrf')
+  const userId = await verifyToken(c.req.raw)
+  const token = generateCsrfToken(userId)
+  return c.json({ csrf_token: token })
+})
 
 app.post('/documents/upload', async c => {
+  assertRateLimit(c, 'upload')
   const userId = await verifyToken(c.req.raw)
+  assertCsrfToken(userId, c.req.header('x-csrf-token'))
   const organizationId = c.req.query('organizationId') ?? ''
   if (!UUID.test(organizationId)) throw new HttpError(400, 'Invalid organization ID.')
   const objectPath = c.req.query('path') ?? ''
@@ -151,7 +166,9 @@ app.post('/documents/upload', async c => {
 })
 
 app.post('/documents/presign', async c => {
+  assertRateLimit(c, 'presign')
   const userId = await verifyToken(c.req.raw)
+  assertCsrfToken(userId, c.req.header('x-csrf-token'))
   const body = (await c.req.json().catch(() => null)) as { objectPath?: unknown } | null
   const objectPath = typeof body?.objectPath === 'string' ? body.objectPath : ''
   if (!objectPath) throw new HttpError(400, 'objectPath is required.')
@@ -174,6 +191,7 @@ app.post('/documents/presign', async c => {
 })
 
 app.get('/documents/download/:encodedPath', async c => {
+  assertRateLimit(c, 'general')
   const userId = await verifyToken(c.req.raw)
   const objectPath = c.req.param('encodedPath')
   if (!objectPath) throw new HttpError(400, 'Invalid object path.')
@@ -213,7 +231,9 @@ app.get('/documents/download/:encodedPath', async c => {
  * retries it.
  */
 app.post('/overdue/notify', async c => {
+  assertRateLimit(c, 'overdue')
   const userId = await verifyToken(c.req.raw)
+  assertCsrfToken(userId, c.req.header('x-csrf-token'))
   const body = (await c.req.json().catch(() => null)) as { organizationId?: unknown } | null
   const organizationId = typeof body?.organizationId === 'string' ? body.organizationId : ''
   if (!UUID.test(organizationId)) throw new HttpError(400, 'Invalid organization ID.')

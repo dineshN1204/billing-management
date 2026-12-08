@@ -158,14 +158,44 @@ export class BackendRequestError extends Error {
  * Every failure carries the HTTP status so callers can map it to a message the
  * user can act on. Functions reject the token before any side effect, so the
  * single replay is safe against upload and OCR-invocation endpoints alike.
+ *
+ * State-changing calls (POST / PUT / DELETE / PATCH) also obtain a CSRF token
+ * from `{base}/csrf-token` and send it as the `X-CSRF-Token` header. A fresh
+ * CSRF token is obtained on every attempt, including retries, since tokens are
+ * single-use on the server.
  */
 export async function backendRequest<T>(base: string, path: string, init: RequestInit = {}): Promise<T> {
   const url = `${base.replace(/\/$/, '')}${path}`
+  const method = (init.method ?? 'GET').toUpperCase()
+  const isStateChanging = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
 
-  async function run(token: string, retried: boolean): Promise<T> {
+  async function fetchCsrfToken(token: string): Promise<string | null> {
+    try {
+      const response = await fetch(`${base.replace(/\/$/, '')}/csrf-token`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!response.ok) return null
+      const payload = (await response.json().catch(() => null)) as { csrf_token?: string } | null
+      return payload?.csrf_token ?? null
+    } catch {
+      return null
+    }
+  }
+
+  async function run(sessionToken: string, retried: boolean): Promise<T> {
+    let csrfToken: string | null = null
+    if (isStateChanging) {
+      csrfToken = await fetchCsrfToken(sessionToken)
+      if (!csrfToken) throw new BackendRequestError(403, 'Unable to obtain CSRF token. Please refresh and retry.')
+    }
+
+    const headers: Record<string, string> = { Authorization: `Bearer ${sessionToken}` }
+    if (csrfToken) headers['X-CSRF-Token'] = csrfToken
+    if (init.headers) Object.assign(headers, init.headers)
+
     const response = await fetch(url, {
       ...init,
-      headers: { Authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
+      headers,
     })
     const payload = (await response.json().catch(() => null)) as { error?: string } | null
     if (response.ok) return payload as T

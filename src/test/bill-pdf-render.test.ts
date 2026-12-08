@@ -195,7 +195,7 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
     expect(drawn, 'an empty outward DC block was drawn').not.toContain('OutwardDC')
   })
 
-  it('prints the signature on the last page only', async () => {
+  it('prints the signature inline after the totals', async () => {
     const def = buildBillDefinition(bill(), [item()], COMPANY, REFERENCES)
     // Signature now appears inline at bottom of content, side-by-side with bank details
     const drawn = await flat(def)
@@ -203,15 +203,15 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
     expect(drawn, 'authorised signatory is missing').toContain('Authorisedsignatory')
   })
 
-  it('reserves A4 margin space for the signature instead of the body', () => {
+  it('bottom margin matches left/right margins (no footer reserved space)', () => {
     const def = buildBillDefinition(bill(), [item()], COMPANY, REFERENCES)
-    // The signature moved from content into the last-page footer; the bottom
-    // margin grows to hold it while left, top and right stay as they were.
+    // The bottom block now flows in normal content, so no extra bottom
+    // margin is needed to reserve footer space.
     const [left, top, right, bottom] = def.pageMargins as number[]
     expect(left).toBe(36)
     expect(top).toBe(32)
     expect(right).toBe(36)
-    expect(bottom, 'bottom margin did not grow to fit the signature').toBeGreaterThanOrEqual(72)
+    expect(bottom).toBe(36)
   })
 
   it('prints bank details left and signature right on the same bottom level', async () => {

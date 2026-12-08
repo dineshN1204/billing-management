@@ -2,7 +2,7 @@ import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { attachDatabasePool } from '@neon/functions'
 import { Hono } from 'hono'
 import { Pool } from 'pg'
-import { HttpError, UUID, corsHeaders, requireMembership, verifyToken } from '../shared/auth'
+import { HttpError, UUID, assertCsrfToken, assertRateLimit, corsHeaders, generateCsrfToken, requireMembership, verifyToken } from '../shared/auth'
 
 const BUCKET = 'bill-attachments'
 const MAX_BYTES = 10 * 1024 * 1024
@@ -84,9 +84,23 @@ app.onError((cause, c) => {
   return c.json({ error: message }, status as 400)
 })
 
+app.get('/health', c => {
+  assertRateLimit(c, 'general')
+  return c.json({ ok: true })
+})
+
+app.get('/csrf-token', async c => {
+  assertRateLimit(c, 'csrf')
+  const userId = await verifyToken(c.req.raw)
+  const token = generateCsrfToken(userId)
+  return c.json({ csrf_token: token })
+})
+
 app.post('/', async c => {
   if (c.req.method !== 'POST') throw new HttpError(405, 'Method not allowed')
+  assertRateLimit(c, 'ocr')
   const userId = await verifyToken(c.req.raw)
+  assertCsrfToken(userId, c.req.header('x-csrf-token'))
   const ocrApiKey = process.env.OCR_API_KEY
   if (!ocrApiKey) throw new HttpError(503, 'OCR is not configured on the server.')
 
