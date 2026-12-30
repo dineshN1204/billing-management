@@ -113,6 +113,18 @@ describe('friendlyError and explainError stay readable', () => {
     expect(friendlyError(rejected)).not.toBe('Your session has expired. Sign in again to continue.')
   })
 
+  it('names an expired session before a permission message when the rejection is JWT-worded', () => {
+    // A lapsed token can come back as a 403 whose body says PGRST301/JWT.
+    // Blaming permissions sent the user to an admin instead of re-signing in.
+    const lapsed = { status: 403, message: 'PGRST301: JWT expired', code: 'PGRST301' }
+    expect(friendlyError(lapsed)).toBe('Your session has expired. Sign in again to continue.')
+  })
+
+  it('still reports genuine row-level-security refusals as a permission problem', () => {
+    const denied = { status: 403, message: 'new row violates row-level security policy for table "customers"', code: '42501' }
+    expect(friendlyError(denied)).toBe('You do not have permission for this action.')
+  })
+
   it('explainError keeps the real cause instead of "[object Object]"', () => {
     // explainError is the one that used to show the raw String(error) to the user.
     const explained = explainError({ message: 'Database connection refused' }, 'fallback')
@@ -133,6 +145,9 @@ describe('isSessionRejected recognises a lapsed session in every shape', () => {
     expect(isSessionRejected(new Error('Invalid JWT signature'))).toBe(true)
     expect(isSessionRejected(new Error('Authentication required. A valid token is needed to access the resource.'))).toBe(true)
     expect(isSessionRejected(new Error('missing authentication credentials'))).toBe(true)
+    // The exact Neon Data API body for a request sent with no bearer token.
+    expect(isSessionRejected(new Error('missing authentication credentials: required authorization bearer token in JWT format'))).toBe(true)
+    expect(isSessionRejected({ code: 'PGRST302', message: 'missing authentication credentials: required authorization bearer token in JWT format' })).toBe(true)
   })
 
   it('recognises it when the failure is a plain object rather than an Error', () => {

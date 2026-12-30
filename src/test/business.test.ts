@@ -28,31 +28,37 @@ describe('business rules', () => {
  */
 describe('the amount received against a bill', () => {
   it('says an unpaid bill has received nothing', () => {
-    expect(paymentBalance(11800, 'unpaid', '')).toEqual({ received: 0, remaining: 11800 })
+    expect(paymentBalance(11800, 'unpaid', '')).toEqual({ received: 0, remaining: 11800, netTotal: 11800 })
   })
 
   it('says a paid bill has received its whole total', () => {
-    expect(paymentBalance(11800, 'paid', '')).toEqual({ received: 11800, remaining: 0 })
+    expect(paymentBalance(11800, 'paid', '')).toEqual({ received: 11800, remaining: 0, netTotal: 11800 })
   })
 
   it('takes what has been typed for a partly paid bill', () => {
-    expect(paymentBalance(11800, 'partial', '5000')).toEqual({ received: 5000, remaining: 6800 })
+    expect(paymentBalance(11800, 'partial', '5000')).toEqual({ received: 5000, remaining: 6800, netTotal: 11800 })
   })
 
   it('treats an empty or unreadable amount as nothing received', () => {
-    expect(paymentBalance(11800, 'partial', '')).toEqual({ received: 0, remaining: 11800 })
-    expect(paymentBalance(11800, 'partial', 'not a number')).toEqual({ received: 0, remaining: 11800 })
+    expect(paymentBalance(11800, 'partial', '')).toEqual({ received: 0, remaining: 11800, netTotal: 11800 })
+    expect(paymentBalance(11800, 'partial', 'not a number')).toEqual({ received: 0, remaining: 11800, netTotal: 11800 })
   })
 
   it('never reports a negative balance', () => {
-    expect(paymentBalance(11800, 'partial', '20000')).toEqual({ received: 20000, remaining: 0 })
+    expect(paymentBalance(11800, 'partial', '20000')).toEqual({ received: 20000, remaining: 0, netTotal: 11800 })
   })
 
   it('rounds the balance to the two decimals the money is stored in', () => {
     // The columns are numeric(14,2), so the database stores 33.33 and the
     // balance it works out is 100 - 33.33. The form has to arrive at the same
     // figure, or the number on the screen and the number on the bill differ.
-    expect(paymentBalance(100, 'partial', '33.333')).toEqual({ received: 33.333, remaining: 66.67 })
+    expect(paymentBalance(100, 'partial', '33.333')).toEqual({ received: 33.333, remaining: 66.67, netTotal: 100 })
+  })
+
+  it('no longer nets a bill-level debit or credit: those are customer-level debit notes now', () => {
+    expect(paymentBalance(11800, 'unpaid', '')).toEqual({ received: 0, remaining: 11800, netTotal: 11800 })
+    expect(paymentBalance(11800, 'paid', '')).toEqual({ received: 11800, remaining: 0, netTotal: 11800 })
+    expect(paymentBalance(11800, 'partial', '5000')).toEqual({ received: 5000, remaining: 6800, netTotal: 11800 })
   })
 })
 
@@ -79,6 +85,12 @@ describe('the balance of a bill', () => {
 
   it('never shows a negative balance', () => {
     expect(billRemaining({ grand_total: 100, paid_amount: 200 })).toBe(0)
+  })
+
+  it('ignores the bill-level debit fields when the generated column has not arrived', () => {
+    expect(billRemaining({ grand_total: 11800, paid_amount: 0, adjustment_type: 'debit', adjustment_amount: 1180 })).toBe(11800)
+    expect(billRemaining({ grand_total: 11800, paid_amount: 5000, adjustment_type: 'debit', adjustment_amount: 1180 })).toBe(6800)
+    expect(billRemaining({ grand_total: 11800, paid_amount: 0, adjustment_type: 'credit', adjustment_amount: 590 })).toBe(11800)
   })
 })
 

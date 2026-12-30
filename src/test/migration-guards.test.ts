@@ -37,6 +37,22 @@ describe('migration transaction hygiene', () => {
   }
 })
 
+describe('an unauthenticated DC dashboard says so instead of blaming membership', () => {
+  it('keeps the auth.uid() guard in the latest dc_dashboard_summary', () => {
+    // 0106 and 0107 redefined the function from 0017's body and dropped the
+    // guard 0021 added, so an expired token produced "you are not a member of
+    // this workspace" and was never retried as a session failure.
+    const files = readdirSync(migrationDir).filter((name) => name.endsWith('.sql')).sort()
+    const defining = files.filter((file) =>
+      /create\s+or\s+replace\s+function\s+public\.dc_dashboard_summary\s*\(/i.test(readFileSync(join(migrationDir, file), 'utf8')),
+    )
+    const latest = defining[defining.length - 1]
+    expect(latest).toBe('0115_dc_dashboard_unauthenticated_guard.sql')
+    const sql = readFileSync(join(migrationDir, latest!), 'utf8')
+    expect(sql).toMatch(/if auth\.uid\(\) is null then[\s\S]{0,200}UNAUTHENTICATED/)
+  })
+})
+
 describe('frontend RPC coverage by migrations', () => {
   const dcApi = readFileSync(join(root, 'src', 'lib', 'dc-api.ts'), 'utf8')
   const called = new Set<string>()

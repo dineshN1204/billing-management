@@ -186,6 +186,16 @@ async function clearFixture() {
   // The billing regression case creates a real bill against the fixture
   // customer; it has to go before the customer row can.
   await q('delete from public.bill_items where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  // The payment ledger (0109) references bills, so its rows go first. Guarded
+  // because a branch that has not applied 0109 yet has no such tables.
+  if ((await q(`select to_regclass('public.payment_receipts') is not null as present`)).rows[0].present) {
+    await q('delete from public.bill_payments where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+    await q('delete from public.payment_receipts where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  }
+  // Debit notes (0118) reference bills, so they go before the bills delete.
+  if ((await q(`select to_regclass('public.debit_notes') is not null as present`)).rows[0].present) {
+    await q('delete from public.debit_notes where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
+  }
   await q('delete from public.bills where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
   await q('delete from public.production_orders where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
   await q('delete from public.job_work_orders where organization_id = any($1::uuid[])', [[ORG, OTHER_ORG, JOB_ORG, NUM_ORG]])
@@ -1893,6 +1903,28 @@ await test('16o. a linked bill makes a bill number find the challan', async () =
   await attach()
   assertEqual((await rpcRows('dc_linked_bills', ['::uuid', '::uuid'], ORG, linkedOutward.id)).length, 1,
     're-linking the same bill must not detach it')
+})
+
+await test('16p. dc_line_sources reports the inward document id, not the item id', async () => {
+  // 0031 mapped its select positionally: the fourth column is declared
+  // `source_inward_dc_id uuid` but the fourth expression was `si.id` - the
+  // inward ITEM's id. The detail page builds /dc/inward/<that uuid>, which
+  // exists in dc_items and never in dc_documents, so a real inward challan
+  // read as "Challan not found". 0114 puts `si.dc_id` in that position; this
+  // case pins it so the link cannot break again.
+  const rows = await rpcRows('dc_line_sources', ['::uuid', '::uuid'], ORG, linkedOutward.id)
+  assert(rows.length === 2, 'both outward lines are linked to inward lines')
+  for (const row of rows) {
+    assertEqual(row.source_inward_dc_id, linkedInward.id,
+      'the document id is the inward CHALLAN the material arrived on')
+    assert(row.source_inward_dc_id !== row.source_inward_item_id,
+      'the item id and the document id are different rows; they must not be confused')
+  }
+  assertEqual(rows[0].source_inward_dc_number, linkedInward.dc_number,
+    'the number printed beside the link is the inward challan number')
+  const secondRows = await rpcRows('dc_line_sources', ['::uuid', '::uuid'], ORG, secondOutward.id)
+  assertEqual(secondRows[0].source_inward_dc_id, linkedInward.id,
+    'the second outward challan links to the same inward document')
 })
 
 // ---------------------------------------------------------------------------
@@ -3794,6 +3826,487 @@ await test('14d. serialises two simultaneous dispatches of the same material', a
     await racerA.end()
     await racerB.end()
   }
+})
+
+// ---------------------------------------------------------------------------
+// 22. Bulk payment allocation across a customer's bills (migration 0108)
+//
+// One payment recorded on the customer profile is spread across their open
+// bills oldest-first: each bill becomes paid, partial, or is left unpaid as
+// the money covers it, and any surplus beyond every open bill is held as a
+// customer advance. This is the allocation the business asked for, built on
+// the single-figure paid_amount model from 0038.
+//
+// Each case makes its own dedicated customer, so the allocation is not affected
+// by bills left open for Customer A by the DC cases above, and the oldest-first
+// order is exactly the set of bills this case created.
+// ---------------------------------------------------------------------------
+
+group('Bulk payment allocation')
+
+let bulkPaySeq = 0
+
+/**
+ * A fresh customer with the given bills, created as the owner (the authenticated
+ * role has no INSERT grant on bills or customers), then impersonated so the RPC
+ * below runs with the same rights the browser has.
+ *
+ * `bills` is a list of `{ number, date, total }`. The amounts are written so the
+ * totals-consistency CHECK holds: subtotal = taxable = grand_total = total, with
+ * no discount, tax or cess.
+ */
+async function bulkPayCustomer(bills) {
+  await q('reset role')
+  bulkPaySeq += 1
+  // A valid 15-character GSTIN (the customers_gstin_check requires ^[0-9A-Z]{15}$),
+  // unique per case via the zero-padded sequence in the four-digit block. The name
+  // is returned too, because the bill snapshot needs it (bills.customer_name is
+  // NOT NULL).
+  const customer = (await q(
+    `insert into public.customers (organization_id, name, gstin, party_type)
+     values ($1, $2, $3, 'customer') returning id, name`,
+    [ORG, `Bulk Pay Co ${bulkPaySeq}`, `33GGGGG${String(bulkPaySeq).padStart(4, '0')}BCZ1`],
+  )).rows[0]
+  for (const b of bills) {
+    await q(
+      `insert into public.bills
+         (organization_id, customer_id, customer_name, bill_number, bill_date,
+          subtotal, discount_total, taxable_amount, cgst_amount, sgst_amount, igst_amount, tax_total, cess_amount, grand_total)
+       values ($1, $2, $3, $4, $5, $6, 0, $6, 0, 0, 0, 0, 0, $6)`,
+      [ORG, customer.id, customer.name, b.number, b.date, b.total],
+    )
+  }
+  await impersonate()
+  // Return the whole row, not just the id: the cases below read `customer.id`,
+  // matching the inline pattern in 22a. Returning the bare id string made
+  // `customer.id` undefined and the RPC saw a null uuid.
+  return customer
+}
+
+/** Calls the multi-argument RPC directly (the jsonb `rpc` helper does not fit). */
+const bulkPay = (customerId, amount, date, method = null, notes = null) =>
+  q(
+    `select public.bulk_pay_customer_bills($1::uuid, $2::numeric, $3::date, $4::text, $5::text) as result`,
+    [customerId, amount, date, method, notes],
+  ).then(out => out.rows[0].result)
+
+const billRow = async (billId) =>
+  (await q(`select payment_status, paid_amount, remaining_amount, payment_date, payment_method from public.bills where id = $1`, [billId])).rows[0]
+
+await test('22a. allocates oldest-first and marks each bill paid, partial or unpaid', async () => {
+  await q('reset role')
+  const customer = (await q(
+    `insert into public.customers (organization_id, name, gstin, party_type)
+     values ($1, 'Bulk Pay Order Co', '33HHHHH0007BCZ1', 'customer') returning id, name`, [ORG])).rows[0]
+  const mk = async (number, date, total) => (await q(
+    `insert into public.bills
+       (organization_id, customer_id, customer_name, bill_number, bill_date,
+        subtotal, discount_total, taxable_amount, cgst_amount, sgst_amount, igst_amount, tax_total, cess_amount, grand_total)
+     values ($1, $2, $3, $4, $5, $6, 0, $6, 0, 0, 0, 0, 0, $6) returning id`,
+    [ORG, customer.id, customer.name, number, date, total])).rows[0].id
+  // Deliberately inserted newest-first to prove the RPC re-orders by bill_date.
+  const bill3 = await mk('BULK-3', '2026-12-02', 3000)
+  const bill1 = await mk('BULK-1', '2026-11-05', 1000)
+  const bill2 = await mk('BULK-2', '2026-12-01', 2000)
+  await impersonate()
+
+  const result = await bulkPay(customer.id, 2500, '2026-12-26', 'upi')
+
+  assertEqual(num(result.amount), 2500, 'the payment amount is echoed back')
+  assertEqual(num(result.bills_affected), 2, 'two bills were touched')
+  assertEqual(num(result.fully_paid), 1, 'the oldest bill is paid in full')
+  assertEqual(num(result.partially_paid), 1, 'the next bill is partly paid')
+  assertEqual(num(result.advance), 0, 'nothing is left over, so no advance')
+
+  // The oldest bill (1000) is fully covered and becomes paid.
+  const b1 = await billRow(bill1)
+  assertEqual(b1.payment_status, 'paid', 'the oldest bill is paid')
+  assertEqual(num(b1.paid_amount), 1000, 'its whole total is received')
+  assertEqual(num(b1.remaining_amount), 0, 'nothing is owed on it')
+
+  // The second-oldest (2000) takes the remaining 1500 and becomes partial.
+  const b2 = await billRow(bill2)
+  assertEqual(b2.payment_status, 'partial', 'the second bill is partly paid')
+  assertEqual(num(b2.paid_amount), 1500, 'it received the 1500 left after the first bill')
+  assertEqual(num(b2.remaining_amount), 500, '500 is still owed on it')
+
+  // The newest bill is untouched and stays unpaid.
+  const b3 = await billRow(bill3)
+  assertEqual(b3.payment_status, 'unpaid', 'the newest bill was not reached')
+  assertEqual(num(b3.paid_amount), 0, 'nothing was received against it')
+  assertEqual(num(b3.remaining_amount), 3000, 'it still owes its whole total')
+
+  // The payment date and method are recorded on the bills that received money.
+  assert(b1.payment_date !== null, 'the paid bill records a payment date')
+  assertEqual(b1.payment_method, 'upi', 'the payment method is recorded')
+})
+
+await test('22b. a surplus beyond every open bill is held as a customer advance', async () => {
+  const customer = await bulkPayCustomer([
+    { number: 'BULK-A1', date: '2026-11-01', total: 1000 },
+    { number: 'BULK-A2', date: '2026-11-02', total: 2000 },
+  ])
+
+  const result = await bulkPay(customer.id, 5000, '2026-12-26')
+
+  assertEqual(num(result.bills_affected), 2, 'both bills are settled')
+  assertEqual(num(result.fully_paid), 2, 'both are paid in full')
+  assertEqual(num(result.advance), 2000, 'the 2000 surplus is an advance')
+
+  const cust = (await q(`select advance_balance from public.customers where id = $1`, [customer.id])).rows[0]
+  assertEqual(num(cust.advance_balance), 2000, 'the advance is held against the customer')
+})
+
+await test('22c. a payment with no open bills at all is entirely an advance', async () => {
+  const customer = await bulkPayCustomer([])
+
+  const result = await bulkPay(customer.id, 1500, '2026-12-26')
+
+  assertEqual(num(result.bills_affected), 0, 'no bill was touched')
+  assertEqual(num(result.advance), 1500, 'the whole amount is an advance')
+  const cust = (await q(`select advance_balance from public.customers where id = $1`, [customer.id])).rows[0]
+  assertEqual(num(cust.advance_balance), 1500, 'the advance is held against the customer')
+})
+
+await test('22d. advances accumulate across separate payments', async () => {
+  const customer = await bulkPayCustomer([{ number: 'BULK-C1', date: '2026-11-01', total: 500 }])
+
+  await bulkPay(customer.id, 1000, '2026-12-01') // settles the 500 bill, 500 advance
+  const second = await bulkPay(customer.id, 700, '2026-12-02') // no open bills, all advance
+
+  assertEqual(num(second.advance), 700, 'the second payment has no bill to settle, so it is all advance')
+  const cust = (await q(`select advance_balance from public.customers where id = $1`, [customer.id])).rows[0]
+  assertEqual(num(cust.advance_balance), 1200, 'the two advances add up on the customer')
+})
+
+await test('22e. refuses a non-positive amount', async () => {
+  const customer = await bulkPayCustomer([{ number: 'BULK-D1', date: '2026-11-01', total: 1000 }])
+  await assertRejects(() => bulkPay(customer.id, 0, '2026-12-26'), 'VALIDATION_ERROR', 'a zero amount must be refused')
+  await assertRejects(() => bulkPay(customer.id, -50, '2026-12-26'), 'VALIDATION_ERROR', 'a negative amount must be refused')
+})
+
+await test('22f. customer_summary reports the advance balance', async () => {
+  const customer = await bulkPayCustomer([{ number: 'BULK-E1', date: '2026-11-01', total: 1000 }])
+  await bulkPay(customer.id, 3000, '2026-12-26') // settles 1000, 2000 advance
+
+  // customer_summary takes a bare uuid, not a jsonb payload, so it is called
+  // directly rather than through the jsonb `rpc` helper.
+  const summary = (await q(`select public.customer_summary($1::uuid) as result`, [customer.id])).rows[0].result
+  assertEqual(num(summary.advance_balance), 2000, 'the summary carries the advance')
+  assertEqual(num(summary.total_paid), 1000, 'the bill is counted as paid')
+  assertEqual(num(summary.pending_amount), 0, 'nothing is owed once the bill is settled')
+})
+
+// ---------------------------------------------------------------------------
+// 23. The payment ledger (migration 0109)
+//
+// Every payment a bill receives leaves a receipt and an allocation row, the
+// bill's paid_amount stays the sum of the live allocations, and a correction
+// is a void plus a new row. The bill form predates the ledger and writes
+// paid_amount directly, so a trigger reconciles those writes into the ledger.
+// ---------------------------------------------------------------------------
+
+group('Payment ledger')
+
+const recordBillPayment = (org, billId, amount, date, method = null, reference = null) =>
+  q(
+    `select public.record_bill_payment($1::uuid, $2::uuid, $3::numeric, $4::date, $5::text, $6::text) as result`,
+    [org, billId, amount, date, method, reference],
+  ).then(out => out.rows[0].result)
+
+const voidBillPayment = (org, receiptId, billId) =>
+  q(
+    `select public.void_bill_payment($1::uuid, $2::uuid, $3::uuid, null::text) as result`,
+    [org, receiptId, billId],
+  ).then(out => out.rows[0].result)
+
+const billHistory = async billId =>
+  (await q(`select * from public.bill_payment_history($1::uuid)`, [billId])).rows
+
+const ledgerSum = async billId =>
+  num((await q(`select coalesce(sum(amount), 0) as total from public.bill_payments where bill_id = $1 and voided_at is null`, [billId])).rows[0].total)
+
+await test('23a. records two payments against one bill and keeps the ledger in step', async () => {
+  const customer = await bulkPayCustomer([{ number: 'LED-A1', date: '2026-11-01', total: 1000 }])
+  const billId = (await q(`select id from public.bills where customer_id = $1`, [customer.id])).rows[0].id
+
+  const first = await recordBillPayment(ORG, billId, 400, '2026-11-10', 'upi', 'UTR-1')
+  assertEqual(num(first.new_paid_amount), 400, 'the first payment lands on the bill')
+  assertEqual(first.new_payment_status, 'partial', 'a part payment leaves the bill partial')
+
+  const second = await recordBillPayment(ORG, billId, 600, '2026-11-20', 'bank_transfer')
+  assertEqual(num(second.new_paid_amount), 1000, 'the second payment completes the bill')
+  assertEqual(second.new_payment_status, 'paid', 'the bill is paid once the ledger reaches its total')
+
+  const bill = await billRow(billId)
+  assertEqual(num(bill.paid_amount), 1000, 'paid_amount is the sum received')
+  assertEqual(num(await ledgerSum(billId)), 1000, 'and the ledger sum agrees with it')
+
+  const history = await billHistory(billId)
+  assertEqual(history.length, 2, 'both payments are listed')
+  assertEqual(history.map(h => `${h.payment_date}:${num(h.amount)}`), ['2026-11-20:600', '2026-11-10:400'], 'newest payment first, with its own date and amount')
+  assertEqual(history[1].payment_method, 'upi', 'each payment keeps its own method')
+  assertEqual(history[1].reference, 'UTR-1', 'the reference is kept')
+})
+
+await test('23b. refuses an amount beyond the remaining balance and a date before the bill', async () => {
+  const customer = await bulkPayCustomer([{ number: 'LED-B1', date: '2026-11-01', total: 500 }])
+  const billId = (await q(`select id from public.bills where customer_id = $1`, [customer.id])).rows[0].id
+
+  await assertRejects(
+    () => recordBillPayment(ORG, billId, 501, '2026-11-10'),
+    'VALIDATION_ERROR',
+    'a payment larger than the bill remaining must be refused',
+  )
+  await assertRejects(
+    () => recordBillPayment(ORG, billId, 100, '2026-10-31'),
+    'VALIDATION_ERROR',
+    'a payment dated before the bill must be refused',
+  )
+  assertEqual(num(await ledgerSum(billId)), 0, 'neither refused payment left a ledger row')
+})
+
+await test('23c. voiding a payment lowers the bill and keeps the voided row visible', async () => {
+  const customer = await bulkPayCustomer([{ number: 'LED-C1', date: '2026-11-01', total: 1000 }])
+  const billId = (await q(`select id from public.bills where customer_id = $1`, [customer.id])).rows[0].id
+
+  const first = await recordBillPayment(ORG, billId, 700, '2026-11-10', 'cash')
+  await recordBillPayment(ORG, billId, 300, '2026-11-12', 'upi')
+
+  const voided = await voidBillPayment(ORG, first.receipt_id, billId)
+  assertEqual(num(voided.new_paid_amount), 300, 'voiding removes that payment from the total')
+  assertEqual(voided.new_payment_status, 'partial', 'a fully paid bill drops back to partial')
+
+  const bill = await billRow(billId)
+  assertEqual(num(bill.paid_amount), 300, 'the bill agrees with the ledger after the void')
+  assertEqual(num(await ledgerSum(billId)), 300, 'the live ledger sum agrees too')
+
+  const history = await billHistory(billId)
+  assertEqual(history.length, 2, 'both rows stay on the history')
+  assertEqual(history.filter(h => h.voided).length, 1, 'exactly the voided payment is marked void')
+
+  await assertRejects(
+    () => voidBillPayment(ORG, first.receipt_id, billId),
+    'NOT_FOUND',
+    'voiding the same payment twice must be refused',
+  )
+})
+
+await test('23d. a bulk payment writes one ledger allocation per bill it settles', async () => {
+  const customer = await bulkPayCustomer([
+    { number: 'LED-D1', date: '2026-11-01', total: 1000 },
+    { number: 'LED-D2', date: '2026-11-02', total: 2000 },
+  ])
+  const result = await bulkPay(customer.id, 2500, '2026-12-26', 'upi')
+  assertEqual(num(result.bills_affected), 2, 'the bulk payment touched both bills')
+
+  const rows = (await q(
+    `select pr.source, pr.payment_date::text as payment_date, bp.amount, b.bill_number
+       from public.bill_payments bp
+       join public.payment_receipts pr on pr.id = bp.receipt_id
+       join public.bills b on b.id = bp.bill_id
+      where b.customer_id = $1 and bp.voided_at is null
+      order by b.bill_number`,
+    [customer.id],
+  )).rows
+  assertEqual(rows.map(r => `${r.bill_number}:${num(r.amount)}`), ['LED-D1:1000', 'LED-D2:1500'], 'each settled bill has its own allocation for the slice it received')
+  assertEqual(rows.every(r => r.source === 'bulk' && r.payment_date === '2026-12-26'), true, 'every allocation carries the bulk payment date and source')
+
+  const ledger = (await q(`select * from public.customer_payment_ledger($1::uuid, $2::uuid)`, [ORG, customer.id])).rows
+  assertEqual(ledger.length, 2, 'the customer ledger lists both allocations')
+  assertEqual(ledger.reduce((sum, r) => sum + num(r.allocated), 0), 2500, 'and they add back up to the amount paid')
+})
+
+await test('23e. a direct paid_amount write (the bill form path) is reconciled into the ledger', async () => {
+  const customer = await bulkPayCustomer([{ number: 'LED-E1', date: '2026-11-01', total: 1000 }])
+  const billId = (await q(`select id from public.bills where customer_id = $1`, [customer.id])).rows[0].id
+
+  // Exactly what upsert_bill does: one UPDATE that sets paid_amount, status,
+  // payment_date and payment_method together, with no ledger row of its own.
+  await q('reset role')
+  await q(
+    `update public.bills
+        set paid_amount = 400, payment_status = 'partial',
+            payment_date = '2026-11-15', payment_method = 'card'
+      where id = $1`,
+    [billId],
+  )
+  assertEqual(num(await ledgerSum(billId)), 400, 'raising paid_amount directly creates the missing allocation')
+  let history = await billHistory(billId)
+  assertEqual(history.map(h => `${h.payment_date}:${num(h.amount)}`), ['2026-11-15:400'], 'the reconciled row carries the bill payment date')
+
+  // Lowering it again voids and splits so the ledger follows.
+  await q(
+    `update public.bills
+        set paid_amount = 250, payment_status = 'partial',
+            payment_date = '2026-11-15', payment_method = 'card'
+      where id = $1`,
+    [billId],
+  )
+  assertEqual(num(await ledgerSum(billId)), 250, 'lowering paid_amount directly reduces the ledger to match')
+  history = await billHistory(billId)
+  assertEqual(history.filter(h => h.voided).length, 1, 'the replaced 400 row is voided')
+  assertEqual(history.filter(h => !h.voided).map(h => num(h.amount)), [250], 'and a 250 row takes its place')
+  await impersonate()
+})
+
+await test('23f. the ledger RPCs do not leak across organizations', async () => {
+  const customer = await bulkPayCustomer([{ number: 'LED-F1', date: '2026-11-01', total: 1000 }])
+  const billId = (await q(`select id from public.bills where customer_id = $1`, [customer.id])).rows[0].id
+  await recordBillPayment(ORG, billId, 100, '2026-11-10')
+
+  const foreign = (await q(`select * from public.customer_payment_ledger($1::uuid, $2::uuid)`, [OTHER_ORG, foreignId])).rows
+  assertEqual(foreign.length, 0, 'another organization\'s ledger reads empty')
+
+  await assertRejects(
+    () => recordBillPayment(OTHER_ORG, billId, 100, '2026-11-10'),
+    'NOT_FOUND',
+    'a bill in another organization cannot be paid through this one',
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// 24. Debit notes as a customer-level offset (migration 0118)
+//
+// A debit note is a record the customer files (optionally against a bill)
+// with its own date and a reason. It reduces the customer's net payable in
+// total; it never changes a bill's total, paid amount, status or invoice,
+// and the bill-level credit/debit adjustment of 0111-0113 is retired.
+// ---------------------------------------------------------------------------
+
+group('Debit notes')
+
+const createDebit = (org, customer, billId, date, amount, reason) =>
+  q(
+    `select public.create_debit_note($1::uuid, $2::uuid, $3::uuid, $4::date, $5::numeric, $6::text) as result`,
+    [org, customer, billId, date, amount, reason],
+  ).then(out => out.rows[0].result)
+
+const voidDebit = (org, id) =>
+  q(`select public.void_debit_note($1::uuid, $2::uuid, null::text) as result`, [org, id]).then(out => out.rows[0].result)
+
+const summaryOf = async custId =>
+  (await q(`select public.customer_summary($1::uuid) as result`, [custId])).rows[0].result
+
+let adjDebitBill = null
+let adjDebitNote = null
+let adjCustomer = null
+
+await test('24a. a debit note does not change its bill at all', async () => {
+  await q('reset role')
+  adjCustomer = (await q(
+    `insert into public.customers (organization_id, name, gstin, party_type)
+     values ($1, 'Adj Note Co', '33KKKKK0012CDZ1', 'customer') returning id, name`, [ORG])).rows[0]
+  await impersonate()
+  const bill = await rpc('save_bill', {
+    organization_id: ORG, customer_id: adjCustomer.id, bill_number: 'ADJ-1', bill_date: '2026-12-10',
+    tax_mode: 'intra', payment_status: 'unpaid', source_type: 'manual', verification_status: 'unverified',
+    items: [{ product_name: 'Adj Shaft', unit: 'NOS', quantity: '7', rate: '1000.00', discount: '0', gst_rate: '18' }],
+  }, false)
+  adjDebitBill = bill.bill
+  assertEqual(num(adjDebitBill.grand_total), 8260, 'the invoice grand total')
+  assertEqual(num(adjDebitBill.remaining_amount), 8260, 'and the whole of it is owed')
+  assertEqual(adjDebitBill.adjustment_type, 'none', 'the retired bill adjustment stays none')
+
+  adjDebitNote = await createDebit(ORG, adjCustomer.id, adjDebitBill.id, '2026-12-20', 826, '1 NOS rejected - damage at customer')
+  assertEqual(num(adjDebitNote.amount), 826, 'the debit amount is stored exactly as given, GST included')
+
+  const after = await billRow(adjDebitBill.id)
+  assertEqual(num(after.remaining_amount), 8260, 'the bill still owes its whole total: debits never net a bill')
+  assertEqual(num(after.paid_amount), 0, 'no cash has been received')
+  assertEqual(after.payment_status, 'unpaid', 'a debit note is not a payment')
+
+  const listed = await rpcRows('list_debit_notes', ['::uuid', '::uuid'], ORG, adjCustomer.id)
+  assertEqual(listed.length, 1, 'the note is listed for the customer')
+  assertEqual(listed[0].debit_date, '2026-12-20', 'with the date the customer requested it, not the bill date')
+  assertEqual(listed[0].bill_number, 'ADJ-1', 'and the bill it relates to')
+})
+
+await test('24b. the debit offsets the customer total, bulk cash tallies beside it', async () => {
+  let summary = await summaryOf(adjCustomer.id)
+  assertEqual(num(summary.pending_amount), 8260, 'open bills still owe 8260')
+  assertEqual(num(summary.total_debits), 826, 'the active debit total is 826')
+  assertEqual(num(summary.net_payable), 7434, 'net payable is 8260 - 826')
+
+  // Paying the bill in cash does not use the debit up or double-count it:
+  // the cash settles the bill, the debit remains a separate customer claim.
+  const result = await bulkPay(adjCustomer.id, 8260, '2026-12-26', 'upi', 'paid in full, damage deducted separately')
+  assertEqual(num(result.bills_affected), 1, 'the bulk payment settles the bill')
+  assertEqual(num(result.advance), 0, 'nothing is left over')
+  const note = (await q(
+    `select reference from public.payment_receipts where customer_id = $1 and source = 'bulk' limit 1`,
+    [adjCustomer.id])).rows[0]
+  assertEqual(note.reference, 'paid in full, damage deducted separately', 'the received note is stored on the receipt')
+
+  summary = await summaryOf(adjCustomer.id)
+  assertEqual(num(summary.pending_amount), 0, 'nothing is owed on bills once paid')
+  assertEqual(num(summary.total_debits), 826, 'the debit claim still stands on its own')
+  assertEqual(num(summary.net_payable), 0, 'net payable never goes below zero')
+})
+
+await test('24c. a debit note needs an amount and a reason, and a real bill', async () => {
+  await assertRejects(
+    () => createDebit(ORG, adjCustomer.id, null, '2026-12-21', 0, 'nothing'),
+    'amount',
+    'a zero debit is refused',
+  )
+  await assertRejects(
+    () => createDebit(ORG, adjCustomer.id, null, '2026-12-21', 100, '   '),
+    'reason',
+    'a debit without a reason is refused',
+  )
+  await assertRejects(
+    () => createDebit(ORG, adjCustomer.id, '33333333-3333-4333-8333-333333333333', '2026-12-21', 100, 'no such bill'),
+    'bill_id',
+    'a debit against a bill that does not exist is refused',
+  )
+})
+
+await test('24d. voiding a debit note restores the net payable', async () => {
+  // Direct inserts are owner-only by design (see test 19): the fixture bill
+  // is inserted as the owner, then the void RPC runs impersonated again.
+  await q('reset role')
+  const fresh = (await q(
+    `insert into public.bills
+       (organization_id, customer_id, customer_name, bill_number, bill_date,
+        subtotal, discount_total, taxable_amount, cgst_amount, sgst_amount, igst_amount, tax_total, cess_amount, grand_total)
+     values ($1, $2, $3, 'ADJ-9', '2026-12-22', 1000, 0, 1000, 0, 0, 0, 0, 0, 1000) returning id`,
+    [ORG, adjCustomer.id, adjCustomer.name])).rows[0].id
+  assertEqual(num((await billRow(fresh)).remaining_amount), 1000, 'the new bill owes 1000')
+  await impersonate()
+
+  const voided = await voidDebit(ORG, adjDebitNote.id)
+  assertEqual(voided.already_voided, false, 'the note is voided')
+
+  const summary = await summaryOf(adjCustomer.id)
+  assertEqual(num(summary.total_debits), 0, 'no active debits remain')
+  assertEqual(num(summary.net_payable), 1000, 'net payable is the open bill again')
+
+  const again = await voidDebit(ORG, adjDebitNote.id)
+  assertEqual(again.already_voided, true, 'voiding twice is a no-op, not an error')
+})
+
+await test('24e. only an admin can record or void debit notes (0119)', async () => {
+  // Demote the fixture user to staff (the second admin keeps the last-admin
+  // guard satisfied), then restore. memberships.user_id is an FK to the auth
+  // user table, so a synthetic staff user cannot be inserted instead.
+  await q('reset role')
+  await q(`update public.memberships set role = 'staff' where organization_id = $1 and user_id = $2`, [ORG, UID])
+  await impersonate()
+  await assertRejects(
+    () => createDebit(ORG, adjCustomer.id, null, '2026-12-23', 100, 'staff must not add this'),
+    'only an admin can record debit notes',
+    'a staff member cannot record a debit amount',
+  )
+  await assertRejects(
+    () => voidDebit(ORG, adjDebitNote.id),
+    'only an admin can void debit notes',
+    'a staff member cannot void a debit note',
+  )
+  await q('reset role')
+  await q(`update public.memberships set role = 'admin' where organization_id = $1 and user_id = $2`, [ORG, UID])
+  await impersonate()
 })
 
 // Leave the branch exactly as it was found.

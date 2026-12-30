@@ -21,6 +21,7 @@ const bill = (overrides: Partial<Bill> = {}): Bill => ({
   subtotal: 200000, discount_total: 0, taxable_amount: 200000, cgst_amount: 18000, sgst_amount: 18000,
   igst_amount: 0, tax_total: 36000, cess_amount: 0, grand_total: 236000,
   paid_amount: 0, remaining_amount: 236000,
+  adjustment_type: 'none', adjustment_amount: 0, adjustment_reason: null,
   version: 1, cancellation_reason: null, deleted_at: null, created_at: '2026-10-05T09:00:00Z',
   ...overrides,
 })
@@ -91,6 +92,22 @@ describe('Bill document preview', () => {
     expect(html, 'Payment status is missing').toContain('Payment status')
     expect(html, 'Amount received is missing').toContain('Amount received')
     expect(html, 'Balance due is missing').toContain('Balance due')
+  })
+
+  it('never prints a debit/credit or net-payable line: debits are customer-level notes (migration 0118)', () => {
+    const debit = paper(bill({ adjustment_type: 'debit', adjustment_amount: 1180, adjustment_reason: 'damage at customer' }))
+    expect(debit, 'a debit line must not appear on the invoice').not.toContain('Less: Debit')
+    expect(debit, 'the bill is not netted').toContain('236,000')
+    const credit = paper(bill({ adjustment_type: 'credit', adjustment_amount: 590, adjustment_reason: 'additional work' }))
+    expect(credit, 'a credit line must not appear on the invoice').not.toContain('Add: Credit')
+    expect(credit, 'a net payable line must not appear').not.toContain('Net payable')
+  })
+
+  it('prints no adjustment lines when the adjustment is none', () => {
+    const html = paper()
+    expect(html, 'no debit line on a plain bill').not.toContain('Less: Debit')
+    expect(html, 'no credit line on a plain bill').not.toContain('Add: Credit')
+    expect(html, 'no net payable line on a plain bill').not.toContain('Net payable')
   })
 
   it('draws no icon markup (no FileText symbol)', () => {

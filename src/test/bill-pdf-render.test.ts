@@ -51,6 +51,7 @@ const bill = (overrides: Partial<Bill> = {}): Bill => ({
   subtotal: 200000, discount_total: 0, taxable_amount: 200000, cgst_amount: 18000, sgst_amount: 18000,
   igst_amount: 0, tax_total: 36000, cess_amount: 0, grand_total: 236000,
   paid_amount: 0, remaining_amount: 236000,
+  adjustment_type: 'none', adjustment_amount: 0, adjustment_reason: null,
   version: 1, cancellation_reason: null, deleted_at: null, created_at: '2026-10-05T09:00:00Z',
   ...overrides,
 })
@@ -185,6 +186,28 @@ describe('Tax invoice PDF, rendered by the real pdfmake', () => {
     expect(drawn, 'the discount column is missing').toContain('DISCOUNT')
     expect(drawn, 'the discount value is missing').toContain('5,000.00')
     expect(drawn.match(/discount/gi)?.length, 'the discount column and total should both be shown').toBe(2)
+  })
+
+  it('never prints a debit/credit or net-payable line: debits are customer-level notes (migration 0118)', async () => {
+    const debit = await flat(buildBillDefinition(
+      bill({ adjustment_type: 'debit', adjustment_amount: 1180, adjustment_reason: 'damage at customer' }),
+      [item()], COMPANY, REFERENCES,
+    ))
+    expect(debit, 'a debit line must not appear on the PDF').not.toContain('Less:Debit')
+    expect(debit, 'no net payable is printed').not.toContain('Netpayable')
+    expect(debit, 'the grand total is printed unnetted').toContain('2,36,000.00')
+    const credit = await flat(buildBillDefinition(
+      bill({ adjustment_type: 'credit', adjustment_amount: 590 }),
+      [item()], COMPANY, REFERENCES,
+    ))
+    expect(credit, 'a credit line must not appear on the PDF').not.toContain('Add:Credit')
+  })
+
+  it('prints no adjustment lines when the adjustment is none', async () => {
+    const drawn = await flat(buildBillDefinition(bill(), [item()], COMPANY, REFERENCES))
+    expect(drawn, 'no debit line on a plain bill').not.toContain('Less:Debit')
+    expect(drawn, 'no credit line on a plain bill').not.toContain('Add:Credit')
+    expect(drawn, 'no net payable line on a plain bill').not.toContain('Netpayable')
   })
 
   it('leaves out a delivery-challan reference that has no value', async () => {

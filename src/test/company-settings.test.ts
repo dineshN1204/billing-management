@@ -31,6 +31,15 @@ describe('the company details screen', () => {
     expect(read('src/pages/Settings.tsx')).toContain('CompanyProfileCard')
   })
 
+  it('keeps the sidebar of the module the user came from', () => {
+    // /settings belongs to both modules. Deriving the module purely from the
+    // URL flipped the DC sidebar to Billing the moment Company settings was
+    // clicked from DC.
+    const shell = read('src/components/Shell.tsx')
+    expect(shell).toContain("location.pathname === '/settings'")
+    expect(shell).toContain('remembered')
+  })
+
   it('calls nothing that does not exist', () => {
     // `normalizedGstin` was a name that was never defined; the function is
     // `normalizeGstin`. The call threw while the card rendered, and the screen
