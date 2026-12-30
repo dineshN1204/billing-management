@@ -5,6 +5,68 @@ it matters.
 
 ---
 
+## 0. Payment Records and debit notes (added 2026-12-30, migration 0118 — NOT yet applied to production)
+
+**What changed.** The old per-bill credit/debit adjustment (migrations
+0111–0113) is retired: the bill form no longer offers Credit/Debit, and
+`Less: Debit` / `Add: Credit` / `Net payable` no longer print on the invoice
+or PDF. In its place, **Payment Records** in the Billing sidebar is a
+collapsible section with **Received** and **Debit**:
+
+- **Received** lists the payment ledger org-wide (bulk slices grouped by
+  `group_id`, voided allocations excluded) and its `+` records a payment
+  through `bulk_pay_customer_bills`, so the chosen customer's open bills are
+  paid oldest-first and any surplus is held as an advance. The operator's
+  note is now stored on the receipt (`payment_receipts.reference`).
+- **Debit** records debit notes (`public.debit_notes`): a customer-level
+  set-off with its own date (when the customer requested it — deliberately
+  not the bill date), an optional bill, amount and reason. It reduces the
+  customer's **net payable** (`open receivable − advance − active debits`,
+  floored at 0) on the customer profile and the Billing Overview pending
+  figure. It never changes any bill's total, status or invoice. (The
+  standalone Outstanding page was later removed entirely — see §7; the
+  customer profile's own "Payments & debit notes" summary section was also
+  removed in favour of Payment Records, while the profile's Record payment
+  dialog, bill-history Paid-on column and Payments tab remain.)
+
+**Tally rule.** Cash and debits never double-count: a bulk payment pays
+bills (drawing the open receivable down, surplus to the advance); a debit
+note is a separate claim against the total. Paying a bill in cash does not
+consume its debit note.
+
+**Migration status.** `0118_debit_notes_and_revert_bill_debit.sql` replays
+cleanly under `npm run migrate:check` (0 failed) and existing bill-level
+debits are copied into debit notes before `bills.remaining_amount` is
+redefined to `grand_total − paid_amount`. **Applied to the Neon test branch
+(`db-test`) and to production (`ep-lingering-flower…`) on 2026-12-30** —
+production received 0108–0120 in one run (`--target app --allow-production`),
+verified read-only afterwards (119 migrations recorded, latest 0120, all
+debit/bulk RPCs present and granted, Data API endpoint serving). The
+`test:db` debit group (24a–24e) passes on the test branch. Note the
+frontend `.env` URL and `DATABASE_URL_TEST` still point at the test branch
+endpoint (`ep-cool-rain…`); production is the separate unpooled endpoint —
+repointing the frontend env + redeploying the Neon Functions to the
+production branch is a separate, still-pending step. Migration
+`0119_debit_notes_admin_only.sql` (applied to both branches)
+tightens `create_debit_note`/`void_debit_note` from any writable role to
+**organization admin only** — staff/viewers can read the list but cannot
+add or void debit amounts, enforced in the RPCs and mirrored in the UI
+(sidebar `+`, page button, dialog guard). `test:db` group 24e covers the
+staff rejection.
+
+**Known limits.**
+
+- The Received list reads `payment_receipts` + live `bill_payments`; a
+  receipt whose allocations were all voided drops out, but a partly-voided
+  bulk payment shows its live slice total.
+- A debit note linked to a bill is a reference only — deleting/voiding that
+  bill does not void the note; void it from Payment Records → Debit.
+- The org-wide pending on the dashboard subtracts debit notes but not
+  advances (advances are per-customer and roll into each customer's net
+  payable on their profile).
+
+---
+
 ## 1. Outstanding was overstated for partially paid bills (fixed 2026-10-21)
 
 **Severity: high. Affected every receivables figure in the system.**
@@ -131,12 +193,10 @@ the only change is that "waiting" now ends by itself.
 
 ## 7. Outstanding reports have no ageing and no customer roll-up
 
-`/reports/outstanding` is a flat paginated list. It now shows a total for the
-page in view, labelled "in view" because the list is paginated.
-
-Since migrations 0060/0064 it has an Overdue view (`?overdue=1`) that lists
-bills whose payment deadline — per-customer or the organization default — has
-passed, with the deadline and days overdue.
+The standalone Outstanding page (`/reports/outstanding`) was removed — the
+route now redirects to `/reports`, which shows the outstanding total, and
+the bill-by-bill list lives on the Bills page (`/bills?status=overdue` for
+bills past deadline, since migrations 0060/0064).
 
 Still missing: ageing buckets (0–30, 31–60, 61–90, 90+ days), a per-customer
 roll-up, and a customer statement. These are all derivable from existing data
@@ -1067,35 +1127,85 @@ availability is 0 before and 0 after: nothing moved.
 
 ---
 
-## 31. The amount received is one figure, not a history of payments (2026-10-21)
+## 31. The amount received is one figure, not a history of payments (2026-10-21; bulk allocation and advance added 2026-12-26, migration 0108; payment ledger added 2026-12-28, migration 0109)
 
 **What was built.** Migration 0038 gives a bill the amount that has been
 received against it, and the balance that follows from it. Setting the status
 to *partly paid* asks for the amount, and the database refuses a partly paid
 bill without one.
 
-**What it does not do.** The amount is a single figure on the bill: the total
-received so far. It is not a record of payments.
+**What migration 0108 added.** A customer profile can now record **one bulk
+payment** that covers several bills at once. `public.bulk_pay_customer_bills`
+walks the customer's open bills oldest-first (`bill_date`, then `created_at`),
+drawing the amount down against each:
 
-- A customer who pays twice produces **one** figure, and the second payment
-  overwrites the first. The bill cannot say that ₹5,000 came in on the 3rd and
-  ₹3,000 on the 20th.
-- A payment that covers **several** bills cannot be split between them. Each
-  bill carries its own amount, and the money has to be apportioned by hand.
-- An **advance** — money received before the bill was raised — has nowhere to
-  go. It is not a payment against a bill that does not exist yet.
+- a bill whose whole balance is covered becomes **paid**;
+- a bill that gets some but not all becomes **partial**, with its
+  `paid_amount` raised by the slice it received;
+- a bill the amount did not reach is left **unpaid**;
+- whatever is left after every open bill is settled is held as an **advance**
+  on `customers.advance_balance` — money received before a bill exists. It is
+  shown on the customer profile as a note under Pending amount (only when an
+  advance is actually held, since with none held pending and net payable are
+  the same figure) and as a
+  note on the bill form when that customer is picked. It is **not** deducted
+  from a future bill automatically; the operator applies it when a bill is
+  raised, or leaves it as a credit.
 
-**Why it was built this way.** A payments table needs an allocation model
-(one payment across several bills, or several payments against one), and the
-rules of that model are a business decision, not a technical one. Guessing at
-it and shipping it would put wrong money figures in front of a business, which
-is worse than a limitation that is written down. The figure that is built
-answers the question that was actually asked — *how much is still owed* — and
-does it with one number that every screen reads the same way.
+Status, balance and overdue all stay derived: `remaining_amount` is the
+generated `grand_total - paid_amount`, and overdue is computed from the
+deadline, so a paid bill drops off the overdue list and a partial or unpaid
+bill past its deadline still shows it. Nothing is stored and nothing is
+recomputed by hand.
 
-**When the payments table is built**, `bills.paid_amount` becomes the sum of
-the bill's payments, the generated column stays the balance, and nothing on
-the screens has to change.
+**What migration 0109 added.** The payment ledger now exists.
+`public.payment_receipts` holds one row per real-world payment (date, method,
+reference, amount, source), and `public.bill_payments` holds one allocation
+row per bill a receipt was allocated to. `bills.paid_amount` is thereafter
+the sum of the non-void allocations; a trigger (`sync_bill_payment_ledger`)
+reconciles any writer that sets `paid_amount` directly (the bill form), so
+the form and the ledger cannot drift. The bill form keeps its own
+amount/status fields — saving an edited bill still works, and the trigger
+records the difference as an adjusting allocation dated at the bill's
+payment date (falling back to its bill date). A payment on the bill page is
+recorded with `record_bill_payment`, corrected with `void_bill_payment`
+(void plus a new row — never an edit in place), and shown in the bill's
+Payments card, the Bills list Paid-on column (every date stacked with its
+amount), and the customer profile's Payments tab, which is now a
+chronological ledger rather than one row per bill. Pre-ledger amounts were
+backfilled as one flagged opening allocation per bill from its
+`payment_date`/`paid_amount`; the bulk payments recorded before 0109 were
+not replayed, because their money is already inside `paid_amount`.
+
+**What migrations 0111–0112 added.** One credit/debit adjustment per bill,
+entered on the bill form (Section 02) as type (None/Debit/Credit, default
+None), an amount, and a reason. The customer states the figure with GST
+already included (rate 100 stated as 118), so the amount is taken exactly as
+given and no tax is computed on it; the invoice's taxable/GST/Grand total
+never change. Debit lowers the payable total, credit raises it:
+`remaining_amount` is generated on the net figure, payment status follows
+cash (unpaid with no cash, paid once cash + debit − credit reaches the grand
+total), and every payment writer (bill form via `upsert_bill`, bulk payment,
+direct bill payment, void) caps and settles against the net amount. It
+prints below the Grand total as a Less/Add line with a Net payable. This is
+the customer's post-billing rejection/damage deduction — distinct from the
+DC module's own machining rejections, which happen before billing and are
+never billed in the first place.
+
+**What it still does not do.** An **advance** held on the customer is still a
+running balance, not a linked receipt: it is not tied to the payment that
+created it, and it is not automatically applied to the next bill. A recorded
+payment can be voided from the bill page, but there is no refund workflow —
+voiding lowers the bill's received amount and nothing more.
+
+The edit-bill form now adds to a payment rather than replacing it: it shows a
+locked "Already paid" chip (the sum already on the ledger) beside an editable
+new-payment input, and saving sends `alreadyPaid + newPayment` so the ledger
+trigger records only the new amount as a fresh receipt dated on the chosen
+date. The first payment's date stays unchanged; each later payment is a new
+ledger row with its own date. The Bills list Paid-on column, the invoice
+preview, the PDF, and the customer profile's Payments tab all render every
+non-void payment date and amount.
 
 ---
 
@@ -1322,6 +1432,41 @@ is a mirrored cache. `dc_billable_lines` derives `available_to_bill` from it, an
 pre-existing links (17 clean, 8 ambiguous) live on the test branch and were
 reconciled there; production has 0 links, so the backfill was a no-op there and
 the migrations are the fix for future links.
+
+## 38. The inward DC link on an outward challan reported "Challan not found" (fixed 2026-12-29, migration 0114)
+
+**The symptom.** On an outward challan's detail page, the *Against inward
+challans* card showed the right number — e.g. `KI/IN/26-27/0154` — but clicking
+it opened a page reading **"Challan not found"**, even though that inward
+challan plainly existed.
+
+**The cause.** The card's link is built from `item.source_inward_dc_id`, which
+`loadDcBundle` (`src/lib/dc-api.ts`) merges in from the `dc_line_sources` RPC.
+`dc_line_sources` was created by `0031` with a `RETURNS TABLE` whose fourth
+column is declared `source_inward_dc_id uuid`, but the fourth select expression
+was `si.id` — the inward **item's** id. PostgreSQL maps a `RETURN QUERY`'s
+expressions to the table's columns positionally, so every row carried the item
+uuid in the document's column. The page then navigated to
+`/dc/inward/<item uuid>`; that id exists in `dc_items` and never in
+`dc_documents`, so the detail page's head query returned no row and the not-found
+state rendered. The number beside the link came from the same join (`sd.dc_number`)
+and was always correct, which is why only the click was broken.
+
+The sibling defect class is issue 23 (report rows linked to `/dc/inward/undefined`),
+and the form picker was unaffected: `dc_inward_lines` (`0069`) returns the
+document id properly, and the register's `reference_inward_dc_id` is a stored
+column. Only this one read path mis-mapped its columns.
+
+**Now fixed by migration `0114_dc_line_sources_document_id.sql`**, which
+replaces the function's fourth expression with `si.dc_id`. No frontend change
+was needed: `loadDcBundle` and the detail page already treated the value as a
+document id; only the data the RPC handed them was wrong. Because the link is
+derived at read time (`dc_items.source_inward_item_id` is the only stored fact,
+the document id is joined on at every load), applying the migration repairs
+every existing outward challan's link at once — no rows were rewritten.
+Regression guard: `tests/run-dc-tests.mjs` case 16p asserts the RPC returns
+the inward **document** id, not the item id, on both outward challans the
+fixture makes from one inward one.
 
 ## Manual browser checklist
 

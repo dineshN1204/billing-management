@@ -56,7 +56,7 @@ an external service.
 | CSV export | A | Bills, customers, products; formula-injection safe |
 | OCR scan of a paper bill | B | Upload → OCR function → review. **No polling**: the job is re-read once, so a slow backend still reads `queued` until reload |
 | **Bill import from CSV** | B | Real implementation, 43 unit tests. Not yet exercised against a live database |
-| **Partial payments / allocations** | B | Migration 0038: a bill carries the amount received, and the remaining is the database's own figure. A partly paid bill without an amount is refused. **Allocations across bills, and a history of payments, are not built** — see KNOWN_ISSUES §31 |
+| **Partial payments / allocations** | B | Migration 0038: a bill carries the amount received, and the remaining is the database's own figure. A partly paid bill without an amount is refused. **Migration 0108 adds bulk allocation**: one payment recorded on the customer profile is spread across their open bills oldest-first (each becomes paid / partial / left unpaid), and any surplus is held as a customer advance shown on the profile and the bill form. **A history of payments, and automatic deduction of an advance from a future bill, are not built** — see KNOWN_ISSUES §31 |
 | **Multi-bill per DC, partial billing** | A | Migration 0071: each DC line carries `qty_billed`, so one challan can be billed across several bills. Available to bill per line is `qty_dispatched − qty_billed`, enforced in `bill_dc_lines` under row lock. Line-level links in `bill_dc_line_links`. Sum of all bills for a DC line equals `qty_dispatched` when complete. |
 | **Machining remaining respects remaining_quantity** | A | Migration 0072: `dc_inward_line_unmachined` now also returns the `remaining_quantity` from the most recent machining result, so a line with material still left to machine is always offered for a continuation result even when `accepted_qty − accounted` reads zero. |
 | **Credit notes / bill cancellation** | E | `soft_delete_bill` and `restore_bill` exist in the database and are wired to no screen |
@@ -368,7 +368,7 @@ taken.
 | Unified business-partner model | A |
 | Party-type classification | A |
 | Credit limit | B | Stored and displayed; **not enforced** on bill creation |
-| Payment terms | A | Per-organization default (Settings, default 45 days) plus a per-customer override (customer form/profile). Bills past their deadline are flagged overdue across Dashboard, Outstanding, and Bills (migration 0060, 0064) |
+| Payment terms | A | Per-organization default (Settings, default 45 days) plus a per-customer override (customer form/profile). Bills past their deadline are flagged overdue across Dashboard and Bills (migration 0060, 0064) |
 | Outstanding per party | B | Derived from what is owed — the bill total less what has been received (migration 0038) |
 | Transaction history | A |
 | Active/inactive | A | `deleted_at`, soft delete only |
@@ -398,8 +398,8 @@ taken.
 | Billing dashboard | A |
 | DC dashboard | A |
 | Date-ranged reports with filters | A |
-| Outstanding report | B — shows a total, and counts **what is owed** rather than what was invoiced (migration 0038); no ageing |
-| Overdue report | A — `?overdue=1` on Outstanding lists bills whose payment deadline (per-customer or org default) has passed, with deadline and days overdue (migration 0060, 0064) |
+| Outstanding report | B — the standalone Outstanding page was removed; the amount owed lives on Reports (total) and the Bills list (per-bill remaining). `/reports/outstanding` redirects to `/reports` |
+| Overdue report | A — the Bills page Overdue filter (`/bills?status=overdue`, linked from the Dashboard banner) lists bills whose payment deadline (per-customer or org default) has passed, with deadline and days overdue (migration 0060, 0064) |
 | Customer statement | E |
 | Supplier / vendor statement | E |
 | 25+ DC reports | A |

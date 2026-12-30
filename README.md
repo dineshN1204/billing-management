@@ -149,10 +149,12 @@ A bill says how much has been received against it, and what is still owed.
 - The bills list carries **Remaining** next to **Total**, and the outstanding
   report counts what is owed rather than what was invoiced.
 
-The amount is one figure — the total received so far — not a history of
-payments. A customer who pays twice, or a payment that covers several bills,
-still has to be apportioned by hand. `docs/KNOWN_ISSUES.md` §31 has the
-detail.
+A bill can be paid more than once. The edit-bill form shows a locked "Already
+paid" chip beside an editable new-payment input, and each payment is recorded
+as its own ledger row with its own date and method — the first payment's date
+stays unchanged. The Bills list Paid-on column stacks every non-void payment
+date and amount, and the invoice, PDF and customer Payments tab render them
+all. `docs/KNOWN_ISSUES.md` §31 has the detail.
 
 ### Material and quality
 
@@ -411,6 +413,8 @@ beforehand is not optional.
 | `0041` | A bill can be cancelled in the application: Cancel records a reason (admin-only, refusal without one), Restore clears it, and a cancelled bill is excluded from every write path |
 | `0042` | A delivered outward challan can be dispatched against again when the inward line it draws from still has material. Dispatch reopens the challan to `partially_delivered`; the balance guard is the real protection |
 | `0043` | Every job-work line on an outward DC requires a machining result before submission; batch saves atomically (`record_machining_batch`, `require_machining_coverage`). Multi-line DCs must cover all required lines. Existing single-line path preserved. |
+| `0108` | Bulk customer payment (`bulk_pay_customer_bills`): one amount allocated oldest-first across a customer's open bills, with any surplus held as `customers.advance_balance`. |
+| `0109` | Payment ledger: `payment_receipts` (one row per real-world payment) and `bill_payments` (one allocation per bill). `bills.paid_amount` is the sum of non-void allocations; the `sync_bill_payment_ledger` trigger reconciles direct `paid_amount` writes into the ledger, dated on the payment date. The edit-bill form adds to a payment instead of replacing it. |
 
 `0042` and `0043` are **applied** to the branch the browser uses
 (`ep-cool-rain-b3ba9y2y`, which is also `DATABASE_URL_TEST`) — `0043` as of
