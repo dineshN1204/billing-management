@@ -1,0 +1,1 @@
+import"./vendor-react-DkzxssUo.js";import"./vendor-decimal-CaUHonIL.js";import"./index-DjkMD-b5.js";import{e as i}from"./csv-DJLZbkgn.js";function f(t,e,p){if(!t.length)return;const o=p??Object.keys(t[0]);i(e,o,t.map(m=>o.map(r=>m[r])))}export{f as e};
