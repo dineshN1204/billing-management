@@ -202,6 +202,17 @@ Still missing: ageing buckets (0–30, 31–60, 61–90, 90+ days), a per-custom
 roll-up, and a customer statement. These are all derivable from existing data
 and need no schema change.
 
+**DB test status (2026-12-30):** `npm run test:db` passes **142/170**. All
+billing/payment groups pass (bulk payment, payment ledger, debit notes
+24a–24e incl. admin-only). The 28 failures are pre-existing DC-module cases
+(machining reconciliation, delivery completion/POD, inward–outward line
+linking, material ledger, linked-bill availability, renumbering) unchanged
+by the payment-records work — accepted for the production deploy and tracked
+here rather than fixed opportunistically. `npm audit` stands at 9 high
+(transitive, inside the `@neondatabase/neon-js` beta tree; `audit fix
+--force` currently fails with ETARGET on an undefined version) — the Vite
+critical and the moderate/low findings are fixed.
+
 ---
 
 ## 8. No end-to-end or browser tests
