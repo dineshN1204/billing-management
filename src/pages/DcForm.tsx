@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Link2, Save, Send } from 'lucide-react'
-import { Button, Card, DateField, Field, Loading, PageTitle, SelectField, TextArea } from '../components/ui'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link2, Save, Send } from 'lucide-react'
+import { BackLink, Button, Card, DateField, Field, Loading, PageTitle, SelectField, TextArea } from '../components/ui'
 import { DcItemEditor } from '../components/DcItemEditor'
 import { DcPaper } from '../components/DcPaper'
 import { DcPartyPicker } from '../components/DcPartyPicker'
@@ -161,6 +161,14 @@ export function DcForm({ dcType }: { dcType: DcType }) {
 
   const title = DC_TYPE_LABEL[dcType]
   const listPath = dcType === 'inward' ? '/dc/inward' : '/dc/outward'
+
+  // Snapshot of the values as loaded, so Back can ask before discarding work.
+  // The dc number the peek suggested is left out until the operator types
+  // their own (numberChosen), so the suggestion alone never counts as a change.
+  const snapshotRef = useRef<string | null>(null)
+  const snapshotOf = useCallback((f: Form, its: DcItemDraft[]) => JSON.stringify({ form: numberChosen ? f : { ...f, dc_number: '' }, items: its }), [numberChosen])
+  useEffect(() => { if (!loading && snapshotRef.current === null) snapshotRef.current = snapshotOf(form, items) }, [loading, form, items, snapshotOf])
+  const dirty = snapshotRef.current !== null && snapshotOf(form, items) !== snapshotRef.current
 
   // Seed option lists once, then load them for the pickers.
   useEffect(() => {
@@ -985,7 +993,7 @@ export function DcForm({ dcType }: { dcType: DcType }) {
   return (
     <>
       <div className="no-print">
-        <Link className="back-link" to={listPath}><ArrowLeft size={16} /> {DC_TYPE_LABEL[dcType]}s</Link>
+        <BackLink fallback={listPath} dirty={dirty} />
         <PageTitle
           eyebrow={id ? 'EDIT CHALLAN' : 'NEW CHALLAN'}
           title={id ? `Edit ${form.external_dc_number || 'challan'}` : title}

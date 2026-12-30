@@ -1,12 +1,36 @@
 import { useEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from 'react'
-import { Link } from 'react-router-dom'
-import { Calendar, Eye, EyeOff } from 'lucide-react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { ArrowLeft, Calendar, Eye, EyeOff } from 'lucide-react'
 import { JOB_STATUS_LABEL, OUTWARD_STATUS_LABEL, type DcJobStatus, type DcStatus } from '../lib/dc-types'
 import { formatDateInput, parseDateInput } from '../lib/format'
 
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'danger' | 'ghost' }
 export function Button({ variant = 'primary', className = '', ...props }: ButtonProps) {
   return <button className={`button button-${variant} ${className}`} {...props} />
+}
+/** Ask before throwing away unsaved form work. Returns true when the user confirms the discard. */
+export function confirmDiscardChanges() {
+  return window.confirm('Discard your changes? Unsaved changes will be lost.')
+}
+/**
+ * The in-app equivalent of the browser Back button, for the installed PWA
+ * where there is no browser chrome to go back with. Goes to the previous
+ * page in history — wherever the user actually came from — and only falls
+ * back to `fallback` when there is no previous in-app page (a fresh deep
+ * link or PWA cold start), so Back never leaves the app. When `dirty` is
+ * set (a form with unsaved changes), the user confirms the discard first.
+ */
+export function BackLink({ fallback, dirty = false }: { fallback: string; dirty?: boolean }) {
+  const navigate = useNavigate()
+  const location = useLocation()
+  const goBack = () => {
+    if (dirty && !confirmDiscardChanges()) return
+    const idx = (window.history.state as { idx?: number } | null)?.idx
+    const canGoBack = typeof idx === 'number' ? idx > 0 : location.key !== 'default'
+    if (canGoBack) navigate(-1)
+    else navigate(fallback, { replace: true })
+  }
+  return <button type="button" className="back-link" onClick={goBack}><ArrowLeft size={16} /> Back</button>
 }
 export function Card({ className = '', ...props }: HTMLAttributes<HTMLDivElement>) {
   return <div className={`card ${className}`} {...props} />

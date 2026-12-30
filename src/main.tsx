@@ -34,7 +34,8 @@ const BillSettingsPage = lazy(() => import('./pages/BillSettings').then(m => ({ 
 const Scan = lazy(() => import('./pages/Scan').then(m => ({ default: m.Scan })))
 const ScanReview = lazy(() => import('./pages/Scan').then(m => ({ default: m.ScanReview })))
 const Reports = lazy(() => import('./pages/Reports').then(m => ({ default: m.Reports })))
-const Outstanding = lazy(() => import('./pages/Outstanding').then(m => ({ default: m.Outstanding })))
+const ReceivedPayments = lazy(() => import('./pages/PaymentRecords').then(m => ({ default: m.ReceivedPayments })))
+const DebitRecords = lazy(() => import('./pages/PaymentRecords').then(m => ({ default: m.DebitRecords })))
 const Import = lazy(() => import('./pages/Import').then(m => ({ default: m.Import })))
 const AuditLog = lazy(() => import('./pages/AuditLog').then(m => ({ default: m.AuditLog })))
 const Exports = lazy(() => import('./pages/Exports').then(m => ({ default: m.Exports })))
@@ -101,10 +102,13 @@ function RequireSession() {
   }, [user, organization, loadError, graceChecked, refresh, navigate])
   if (loading) return <Boot />
   const from = `${location.pathname}${location.search}`
-  if (!user) return <Navigate to="/signin" replace state={{ from }} />
-  // A lookup that failed means "unknown", never "no workspace": redirecting here
-  // is what asked returning members to set up a workspace they already had.
+  // A failed session/workspace read is "unknown", never "signed out": only a
+  // clean no-session answer (loadError stays null) may redirect to sign-in.
+  // Sending a transient failure to /signin is what made a refresh flash an
+  // auth error that a second refresh then mysteriously cured.
+  if (!user && !loadError) return <Navigate to="/signin" replace state={{ from }} />
   if (loadError) return <LoadWorkspaceError message={loadError} busy={retrying} onRetry={() => { setRetrying(true); void refresh().finally(() => setRetrying(false)) }} />
+  if (!user) return <Navigate to="/signin" replace state={{ from }} />
   if (!organization) return <Boot />
   // Route chunks download on demand, so every protected screen is wrapped in a
   // boundary. Without it a chunk failure would blank the app with no recovery,
@@ -117,7 +121,7 @@ function AppRoutes() {
     <Route path="/signin" element={<SignIn />} />
     <Route path="/onboarding" element={<Onboarding />} />
     <Route element={<RequireSession />}>
-      <Route element={<Shell />}><Route path="/" element={<Navigate to="/dc-dashboard" replace />} /><Route path="/billing-dashboard" element={<Dashboard />} /><Route path="/customers" element={<Customers />} /><Route path="/customers/new" element={<NewCustomer />} /><Route path="/customers/:id" element={<CustomerDetail />} /><Route path="/products" element={<Products />} /><Route path="/products/new" element={<ProductForm />} /><Route path="/products/:id" element={<ProductDetail />} /><Route path="/products/:id/edit" element={<ProductForm />} /><Route path="/bills" element={<Bills />} /><Route path="/bills/new" element={<BillForm />} /><Route path="/bills/settings" element={<BillSettingsPage />} /><Route path="/bills/:id" element={<BillDetail />} /><Route path="/bills/:id/edit" element={<BillForm />} /><Route path="/scan" element={<Scan />} /><Route path="/scan/review/:id" element={<ScanReview />} /><Route path="/reports" element={<Reports />} /><Route path="/reports/outstanding" element={<Outstanding />} /><Route path="/import" element={<Import />} /><Route path="/exports" element={<Exports />} /><Route path="/audit-log" element={<AuditLog />} /><Route path="/settings" element={<Settings />} /><Route path="*" element={<EmptyState title="Page not found" description="This route is not available." action="Go to dashboard" href="/billing-dashboard" />} /></Route>
+      <Route element={<Shell />}><Route path="/" element={<Navigate to="/dc-dashboard" replace />} /><Route path="/billing-dashboard" element={<Dashboard />} /><Route path="/customers" element={<Customers />} /><Route path="/customers/new" element={<NewCustomer />} /><Route path="/customers/:id" element={<CustomerDetail />} /><Route path="/products" element={<Products />} /><Route path="/products/new" element={<ProductForm />} /><Route path="/products/:id" element={<ProductDetail />} /><Route path="/products/:id/edit" element={<ProductForm />} /><Route path="/bills" element={<Bills />} /><Route path="/bills/new" element={<BillForm />} /><Route path="/bills/settings" element={<BillSettingsPage />} /><Route path="/bills/:id" element={<BillDetail />} /><Route path="/bills/:id/edit" element={<BillForm />} /><Route path="/scan" element={<Scan />} /><Route path="/scan/review/:id" element={<ScanReview />} /><Route path="/reports" element={<Reports />} /><Route path="/reports/outstanding" element={<Navigate to="/reports" replace />} /><Route path="/payment-records" element={<Navigate to="/payment-records/received" replace />} /><Route path="/payment-records/received" element={<ReceivedPayments />} /><Route path="/payment-records/debit" element={<DebitRecords />} /><Route path="/import" element={<Import />} /><Route path="/exports" element={<Exports />} /><Route path="/audit-log" element={<AuditLog />} /><Route path="/settings" element={<Settings />} /><Route path="*" element={<EmptyState title="Page not found" description="This route is not available." action="Go to dashboard" href="/billing-dashboard" />} /></Route>
 
       {/*
         Delivery Challan module. It sits in the same session gate as Billing,

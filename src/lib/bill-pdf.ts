@@ -21,7 +21,7 @@ import { billRemaining } from './calculations'
 import type { BillReferences } from './bill-references'
 import { displayDate, plainAmount } from './format'
 import { PDF_FONT_FAMILY, registerPdfFonts } from './pdf-fonts'
-import type { Bill, BillItem } from './types'
+import type { Bill, BillItem, BillPaymentHistoryRow } from './types'
 
 export type Company = {
   name: string
@@ -177,7 +177,6 @@ function totalsGrid(bill: Bill, hasDiscount: boolean): Content[] {
       { text: `Rs. ${plainAmount(bill.grand_total)}`, fontSize: 11, color: strong, bold: true },
     ],
   })
-
   return body
 }
 
@@ -194,6 +193,7 @@ export function buildBillDefinition(
   company: Company,
   references: BillReferences,
   paymentTerms: string[] = [],
+  payments: BillPaymentHistoryRow[] = [],
 ): TDocumentDefinitions {
   const hasDiscount = Number(bill.discount_total) > 0
 
@@ -251,8 +251,15 @@ export function buildBillDefinition(
                 ['Place of supply', text(bill.place_of_supply)],
                 ['Tax type', bill.tax_mode === 'intra' ? 'CGST + SGST' : 'IGST'],
                 ['Payment status', bill.payment_status],
-                ...(bill.payment_date ? [['Payment date', displayDate(bill.payment_date)] as [string, string]] : []),
-                ...(bill.payment_method ? [['Payment method', bill.payment_method] as [string, string]] : []),
+                ...(payments.length > 0
+                  ? payments.filter(p => !p.voided).sort((a, b) => (a.payment_date ?? '').localeCompare(b.payment_date ?? '')).map((p, i) => [
+                      `Payment ${i + 1}`,
+                      `${displayDate(p.payment_date)} · ${p.payment_method ? p.payment_method.replace(/_/g, ' ') : 'not recorded'} · ${plainAmount(p.amount)}`,
+                    ] as [string, string])
+                  : [
+                      ...(bill.payment_date ? [['Payment date', displayDate(bill.payment_date)] as [string, string]] : []),
+                      ...(bill.payment_method ? [['Payment method', bill.payment_method] as [string, string]] : []),
+                    ]),
                 // What has been received, and what is still owed. Printed only when
                 // something has been received: an unpaid invoice has nothing to
                 // report, and a line reading "amount received 0.00" says less than
@@ -450,12 +457,13 @@ export async function downloadBillPdf(
   company: Company,
   references: BillReferences,
   paymentTerms: string[] = [],
+  payments: BillPaymentHistoryRow[] = [],
 ): Promise<void> {
   const pdfmakeModule = (await import('pdfmake')) as unknown as Interop<PdfMake>
   const pdfmake = pdfmakeModule.default ?? pdfmakeModule
   await registerPdfFonts(pdfmake)
 
-  const document = buildBillDefinition(bill, items, company, references, paymentTerms)
+  const document = buildBillDefinition(bill, items, company, references, paymentTerms, payments)
   const safeName = bill.bill_number.replace(/[\\/:*?"<>|]/g, '-')
   await pdfmake.createPdf(document).download(`${safeName}.pdf`)
 }

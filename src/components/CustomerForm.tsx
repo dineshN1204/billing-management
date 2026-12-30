@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { Button, Field, SelectField, TextArea } from './ui'
 import { useAuth } from '../lib/auth'
 import { friendlyError, isValidGstin, normalizeGstin } from '../lib/format'
-import { db } from '../lib/db'
+import { db, queryWithRetry } from '../lib/db'
 import type { Customer, PartyType } from '../lib/types'
 
 const schema = z.object({ name: z.string().trim().min(1, 'Company name is required').max(200), gstin: z.string(), phone: z.string().max(32), email: z.union([z.literal(''), z.string().email()]), address: z.string().max(500), address_line_1: z.string().max(200), address_line_2: z.string().max(200), city: z.string().max(100), state: z.string().max(100), pincode: z.string(), country: z.string().max(100), state_code: z.union([z.literal(''), z.string().regex(/^\d{2}$/, 'State code must be two digits')]), notes: z.string().max(2000), party_type: z.enum(['customer', 'supplier', 'vendor', 'other']), payment_term_days: z.string().refine(v => v.trim() === '' || (/^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 365), 'Payment period is 1–365 days, or leave blank to use the company default') })
@@ -47,12 +47,17 @@ export function CustomerForm({ customer, onClose, onSaved }: { customer?: Custom
     setBusy(true); setError('')
     try {
       if (!customer) {
-        const { data: possible } = await db.from('customers').select('*').eq('organization_id', organization.id).is('deleted_at', null).ilike('name', values.name.trim()).limit(1)
+        const { data: possible } = await queryWithRetry(() => db.from('customers').select('id,name,party_type').eq('organization_id', organization.id).is('deleted_at', null).ilike('name', values.name.trim()).limit(1))
         if (possible?.[0]) { setMatch(possible[0] as Customer); return }
       }
       const termRaw = values.payment_term_days.trim()
       const record = { name: values.name.trim(), gstin: gstin || null, phone: values.phone.trim() || null, email: values.email.trim() || null, address: values.address.trim() || null, address_line_1: values.address_line_1.trim() || null, address_line_2: values.address_line_2.trim() || null, city: values.city.trim() || null, state: values.state.trim() || null, pincode: values.pincode.trim() || null, country: values.country.trim() || null, state_code: values.state_code || null, notes: values.notes.trim() || null, party_type: values.party_type, payment_term_days: termRaw === '' ? null : Number(termRaw) }
-      const result = customer ? await db.from('customers').update(record).eq('id', customer.id).eq('organization_id', organization.id).select().single() : await db.from('customers').insert({ ...record, organization_id: organization.id }).select().single()
+      // Retried through a forced token refresh if the session lapsed while the
+      // form was open: without this a 403 arrived as "no permission" and the
+      // typed customer was lost until a manual reload.
+      const result = customer
+        ? await queryWithRetry(() => db.from('customers').update(record).eq('id', customer.id).eq('organization_id', organization.id).select().single())
+        : await queryWithRetry(() => db.from('customers').insert({ ...record, organization_id: organization.id }).select().single())
       if (result.error) throw result.error
       onSaved(result.data as Customer)
     } catch (cause) { setError(friendlyError(cause)) } finally { setBusy(false) }

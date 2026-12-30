@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowLeft, Download } from 'lucide-react'
-import { Button, Card, DateField, EmptyState, Field, Loading, PageTitle, SelectField, Status } from '../components/ui'
+import { Download } from 'lucide-react'
+import { BackLink, Button, Card, DateField, EmptyState, Field, Loading, PageTitle, SelectField, Status } from '../components/ui'
 import { useAuth } from '../lib/auth'
 import { dcApi } from '../lib/dc-api'
 import { DISPOSITION_LABEL, type Disposition } from '../lib/dc-types'
@@ -168,7 +168,7 @@ export function DcRejections() {
 
   return (
     <>
-      <Link className="back-link" to="/dc-dashboard"><ArrowLeft size={16} /> DC dashboard</Link>
+      <BackLink fallback="/dc-dashboard" />
       <PageTitle
         eyebrow="QUALITY"
         title="Rejection Management"

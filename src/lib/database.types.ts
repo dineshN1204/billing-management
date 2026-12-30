@@ -1,4 +1,4 @@
-import type { Attachment, Bill, BillItem, Customer, OcrJob, Product } from './types'
+import type { Attachment, Bill, BillItem, BillPayment, BillPaymentHistoryRow, Customer, CustomerLedgerRow, DebitNote, OcrJob, PaymentReceipt, Product } from './types'
 
 type Table<Row, Insert = Partial<Row>, Update = Partial<Insert>> = {
   Row: Row
@@ -46,6 +46,9 @@ export type Database = {
       bills: Table<Bill>
       bill_items: Table<BillItem>
       bill_attachments: Table<Attachment>
+      payment_receipts: Table<PaymentReceipt>
+      bill_payments: Table<BillPayment>
+      debit_notes: Table<DebitNote>
       ocr_jobs: Table<OcrJob>
       import_batches: Table<Record<string, unknown>>
       memberships: Table<Record<string, unknown>>
@@ -87,13 +90,92 @@ export type Database = {
         Returns: Array<{ user_id: string | null; email: string | null; full_name: string | null }>
       }
       set_customer_verification: { Args: { target_customer_id: string; new_status: string }; Returns: Customer }
-      dashboard_summary: { Args: { org_id: string }; Returns: { total_customers: number; total_bills: number; total_sales: number; current_fy_sales: number; pending_amount: number; bills_this_month: number } }
-      customer_summary: { Args: { target_customer_id: string }; Returns: { bill_count: number; total_purchase: number; total_paid: number; pending_amount: number; total_gst: number; average_bill: number; last_bill: string | null } }
+      dashboard_summary: { Args: { org_id: string }; Returns: { total_customers: number; total_bills: number; total_sales: number; current_fy_sales: number; pending_amount: number; total_debits: number; bills_this_month: number } }
+      customer_summary: { Args: { target_customer_id: string }; Returns: { bill_count: number; total_purchase: number; total_paid: number; pending_amount: number; total_gst: number; average_bill: number; last_bill: string | null; advance_balance: number; total_debits: number; net_payable: number } }
       customer_products: { Args: { target_customer_id: string }; Returns: Array<{ product_id: string | null; product_name: string; product_code: string | null; quantity: number; total_amount: number; last_purchased: string }> }
       customer_payments: { Args: { target_customer_id: string }; Returns: Array<{ bill_number: string; bill_date: string; payment_status: string; payment_date: string; payment_method: string | null; paid_amount: number; remaining_amount: number }> }
       customer_documents: { Args: { target_customer_id: string }; Returns: Array<{ bill_number: string; bill_date: string; file_name: string | null; file_path: string | null; mime_type: string | null; size_bytes: number }> }
       customer_activity: { Args: { target_customer_id: string }; Returns: Array<{ id: number; created_at: string; actor_id: string | null; action: string; table_name: string; record_id: string | null; old_data: Record<string, unknown> | null; new_data: Record<string, unknown> | null; metadata: Record<string, unknown> }> }
+      /**
+       * Record a debit note: a customer-level set-off against what the customer
+       * owes in total. Optional bill reference, its own date and a required
+       * reason. Added by migration 0118.
+       */
+      create_debit_note: {
+        Args: { p_org: string; p_customer: string; p_bill_id?: string | null; p_debit_date: string; p_amount: number; p_reason: string }
+        Returns: { id: string; customer_id: string; bill_id: string | null; debit_date: string; amount: number; reason: string }
+      }
+      /** Void one debit note (a correction is a void, never an edit). Added by migration 0118. */
+      void_debit_note: {
+        Args: { p_org: string; p_debit_note_id: string; p_reason?: string | null }
+        Returns: { id: string; voided_amount?: number; already_voided: boolean }
+      }
+      /**
+       * Every debit note, org-wide or for one customer, newest first. Passing a
+       * customer id lists only that customer's notes. Added by migration 0118.
+       */
+      list_debit_notes: {
+        Args: { p_org: string; p_customer?: string | null }
+        Returns: Array<DebitNote>
+      }
+      /**
+       * Record a bulk payment against a customer's open bills, oldest first.
+       * Surplus beyond every open bill is held as a customer advance.
+       * Added by migration 0108.
+       */
+      bulk_pay_customer_bills: {
+        Args: {
+          target_customer_id: string
+          amount: number
+          payment_date: string
+          payment_method?: string | null
+          notes?: string | null
+        }
+        Returns: {
+          amount: number
+          bills_affected: number
+          fully_paid: number
+          partially_paid: number
+          advance: number
+          advance_balance: number
+          payment_date: string
+          payment_method: string | null
+          notes: string | null
+          allocation: Array<{
+            bill_id: string
+            bill_number: string
+            bill_date: string
+            grand_total: number
+            allocated: number
+            new_paid_amount: number
+          }>
+        }
+      }
       report_summary: { Args: { org_id: string; start_date: string; end_date: string }; Returns: { taxable: number; cgst: number; sgst: number; igst: number; total_gst: number; cess: number; sales: number; bills: number; pending: number } }
+      /**
+       * The payment ledger for one bill: every allocation, oldest change last.
+       * Added by migration 0109.
+       */
+      bill_payment_history: { Args: { p_bill_id: string }; Returns: Array<BillPaymentHistoryRow> }
+      /** Every payment allocation against a customer's bills, newest first. Added by migration 0109. */
+      customer_payment_ledger: { Args: { p_org: string; p_customer: string }; Returns: Array<CustomerLedgerRow> }
+      /**
+       * Record a payment directly against one bill. Checks the amount against
+       * the bill's remaining balance and writes the ledger rows. Added by
+       * migration 0109.
+       */
+      record_bill_payment: {
+        Args: { p_org: string; p_bill_id: string; p_amount: number; p_payment_date: string; p_payment_method?: string | null; p_reference?: string | null }
+        Returns: { receipt_id: string; bill_id: string; amount: number; new_paid_amount: number; new_payment_status: Bill['payment_status'] }
+      }
+      /**
+       * Void one payment allocation. A correction is a void plus a new row,
+       * never an edit. Added by migration 0109.
+       */
+      void_bill_payment: {
+        Args: { p_org: string; p_receipt_id: string; p_bill_id: string; p_reason?: string | null }
+        Returns: { receipt_id: string; bill_id: string; voided_amount: number; new_paid_amount: number; new_payment_status: Bill['payment_status'] }
+      }
       /**
        * Unpaid/partial bills whose payment deadline has passed (bill date plus
        * `payment_term_days`), oldest deadline first. Added by migration 0060.

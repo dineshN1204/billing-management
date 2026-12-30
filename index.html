@@ -33,9 +33,8 @@
     <meta name="robots" content="noindex, nofollow" />
     <meta name="referrer" content="strict-origin-when-cross-origin" />
 
-    <!-- Preconnects to the data API, so the first query after sign-in does not pay
-         for DNS and TLS. -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <!-- Fonts are self-hosted (see @font-face in src/style.css), so there is no
+         third-party font connection to preconnect to. -->
   </head>
   <body>
     <div id="root"></div>

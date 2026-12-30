@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { ArrowLeft, Ban, Download, Printer, Receipt, Truck } from 'lucide-react'
-import { Button, Card, DateField, EmptyState, Field, Loading, PageTitle, SelectField, Status, JobStatus, TextArea, OutwardStatus } from '../components/ui'
+import { Ban, Download, Printer, Receipt, Truck } from 'lucide-react'
+import { BackLink, Button, Card, DateField, EmptyState, Field, Loading, PageTitle, SelectField, Status, JobStatus, TextArea, OutwardStatus } from '../components/ui'
 import { DcPaper } from '../components/DcPaper'
 import { useAuth } from '../lib/auth'
 import { dcApi, loadDcBundle } from '../lib/dc-api'
@@ -215,7 +215,7 @@ const loadToken = useRef(0)
   if (!bundle || !doc) {
     return (
       <>
-        <Link className="back-link" to="/dc-dashboard"><ArrowLeft size={16} /> Delivery challans</Link>
+        <BackLink fallback="/dc-dashboard" />
         <EmptyState title="Challan not found" description="It may have been removed, or it belongs to another workspace." action="Back to DC dashboard" href="/dc-dashboard" />
       </>
     )
@@ -224,7 +224,7 @@ const loadToken = useRef(0)
   return (
     <>
       <div className="no-print dc-detail">
-        <Link className="back-link" to={listPathFor(doc.dc_type)}><ArrowLeft size={16} /> {DC_TYPE_LABEL[doc.dc_type]}s</Link>
+        <BackLink fallback={listPathFor(doc.dc_type)} />
         <PageTitle
           eyebrow={DC_TYPE_LABEL[doc.dc_type].toUpperCase()}
           title={doc.dc_number}

@@ -4,7 +4,7 @@ import type { BillReferences } from '../lib/bill-references'
 import { referenceText } from '../lib/bill-references'
 import { displayDate, plainAmount, rupeeDisplay } from '../lib/format'
 import type { Company } from '../lib/bill-pdf'
-import type { Bill, BillItem } from '../lib/types'
+import type { Bill, BillItem, BillPaymentHistoryRow } from '../lib/types'
 
 type Props = {
   bill: Bill
@@ -12,6 +12,7 @@ type Props = {
   company: Company
   references: BillReferences
   paymentTerms: string[]
+  payments?: BillPaymentHistoryRow[]
 }
 
 /**
@@ -54,7 +55,7 @@ function RefPair({ label, value }: { label: string; value: string | null | undef
  * `buildBillDefinition` one-for-one, so the on-screen preview, the browser
  * printout and the downloaded PDF are the same document viewed three ways.
  */
-export function BillPaper({ bill, items, company, references, paymentTerms }: Props) {
+export function BillPaper({ bill, items, company, references, paymentTerms, payments = [] }: Props) {
   const hasDiscount = Number(bill.discount_total) > 0
   const hasPayment = bill.payment_status !== 'unpaid'
 
@@ -93,8 +94,14 @@ export function BillPaper({ bill, items, company, references, paymentTerms }: Pr
             <Detail label="Place of supply" value={bill.place_of_supply} />
             <Detail label="Tax type" value={bill.tax_mode === 'intra' ? 'CGST + SGST' : 'IGST'} />
             <Detail label="Payment status" value={bill.payment_status} />
-            {bill.payment_date && <Detail label="Payment date" value={displayDate(bill.payment_date)} />}
-            {bill.payment_method && <Detail label="Payment method" value={bill.payment_method} />}
+            {payments.length > 0 ? payments.filter(p => !p.voided).sort((a, b) => (a.payment_date ?? '').localeCompare(b.payment_date ?? '')).map((p, i) => (
+              <Detail key={i} label={`Payment ${i + 1}`} value={`${displayDate(p.payment_date)} · ${p.payment_method ? p.payment_method.replace(/_/g, ' ') : 'not recorded'} · ${plainAmount(p.amount)}`} />
+            )) : (
+              <>
+                {bill.payment_date && <Detail label="Payment date" value={displayDate(bill.payment_date)} />}
+                {bill.payment_method && <Detail label="Payment method" value={bill.payment_method} />}
+              </>
+            )}
             {hasPayment && (
               <>
                 <Detail label="Amount received" value={plainAmount(bill.paid_amount ?? 0)} />

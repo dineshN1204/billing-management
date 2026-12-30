@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { z } from 'zod'
 import { Plus } from 'lucide-react'
-import { Button, Card, EmptyState, Field, Loading, PageTitle, Pagination, SelectField, Status, TextArea } from '../components/ui'
+import { BackLink, Button, Card, confirmDiscardChanges, EmptyState, Field, Loading, PageTitle, Pagination, SelectField, Status, TextArea } from '../components/ui'
 import { useAuth } from '../lib/auth'
 import { friendlyError, money, displayDate } from '../lib/format'
 import { db } from '../lib/db'
@@ -58,10 +58,11 @@ export function ProductForm() {
   const { organization } = useAuth()
   const navigate = useNavigate()
   const [values, setValues] = useState<ProductValues>(productDefaults)
+  const [snapshot, setSnapshot] = useState<ProductValues>(productDefaults)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(Boolean(id))
-  useEffect(() => { if (!id || !organization) return; const active = true; void settle(() => db.from('products').select('*').eq('id', id).eq('organization_id', organization.id).is('deleted_at', null).single()).then(result => { if (!active) return; if (!result.ok) { setError(friendlyError(result.error)); setLoading(false); return } if (result.value.error) { setError(friendlyError(result.value.error)); setLoading(false); return } const data = result.value.data; if (data) setValues({ name: data.name, product_code: data.product_code || '', hsn_code: data.hsn_code || '', unit: data.unit, default_rate: Number(data.default_rate), gst_rate: Number(data.gst_rate), description: data.description || '' }); else setError('This product no longer exists.'); setLoading(false) }) }, [id, organization])
+  useEffect(() => { if (!id || !organization) return; const active = true; void settle(() => db.from('products').select('*').eq('id', id).eq('organization_id', organization.id).is('deleted_at', null).single()).then(result => { if (!active) return; if (!result.ok) { setError(friendlyError(result.error)); setLoading(false); return } if (result.value.error) { setError(friendlyError(result.value.error)); setLoading(false); return } const data = result.value.data; if (data) { const loaded = { name: data.name, product_code: data.product_code || '', hsn_code: data.hsn_code || '', unit: data.unit, default_rate: Number(data.default_rate), gst_rate: Number(data.gst_rate), description: data.description || '' }; setValues(loaded); setSnapshot(loaded) } else setError('This product no longer exists.'); setLoading(false) }) }, [id, organization])
   if (loading) return <Loading />
   if (organization?.role === 'viewer') return <EmptyState title="Read-only access" description="You cannot edit products with this role." />
   function update(key: keyof ProductValues, value: string | number) { setValues(old => ({ ...old, [key]: value })) }
@@ -91,7 +92,8 @@ export function ProductForm() {
       setBusy(false)
     }
   }
-  return <><PageTitle eyebrow="CATALOG" title={id ? 'Edit product' : 'New product'} description="Defaults speed up bill entry without changing old bills." /><Card className="form-card"><form onSubmit={submit}><div className="form-grid"><Field label="Product name" required value={values.name} onChange={e => update('name', e.target.value)} /><Field label="Product code" value={values.product_code} onChange={e => update('product_code', e.target.value)} /><Field label="HSN code" value={values.hsn_code} onChange={e => update('hsn_code', e.target.value)} /><Field label="Unit" required value={values.unit} onChange={e => update('unit', e.target.value)} /><Field label="Default rate (₹)" type="number" min="0" step="0.0001" value={values.default_rate} onChange={e => update('default_rate', e.target.value)} /><Field label="GST rate (%)" type="number" min="0" max="100" step="0.01" value={values.gst_rate} onChange={e => update('gst_rate', e.target.value)} /><div className="full-width"><TextArea label="Description" value={values.description} onChange={e => update('description', e.target.value)} /></div></div>{error && <p role="alert" className="error-box">{error}</p>}<div className="form-actions"><Button type="button" variant="secondary" onClick={() => navigate('/products')}>Cancel</Button><Button disabled={busy}>{busy ? 'Saving...' : 'Save product'}</Button></div></form></Card></>
+  const dirty = JSON.stringify(values) !== JSON.stringify(snapshot)
+  return <><BackLink fallback="/products" dirty={dirty} /><PageTitle eyebrow="CATALOG" title={id ? 'Edit product' : 'New product'} description="Defaults speed up bill entry without changing old bills." /><Card className="form-card"><form onSubmit={submit}><div className="form-grid"><Field label="Product name" required value={values.name} onChange={e => update('name', e.target.value)} /><Field label="Product code" value={values.product_code} onChange={e => update('product_code', e.target.value)} /><Field label="HSN code" value={values.hsn_code} onChange={e => update('hsn_code', e.target.value)} /><Field label="Unit" required value={values.unit} onChange={e => update('unit', e.target.value)} /><Field label="Default rate (₹)" type="number" min="0" step="0.0001" value={values.default_rate} onChange={e => update('default_rate', e.target.value)} /><Field label="GST rate (%)" type="number" min="0" max="100" step="0.01" value={values.gst_rate} onChange={e => update('gst_rate', e.target.value)} /><div className="full-width"><TextArea label="Description" value={values.description} onChange={e => update('description', e.target.value)} /></div></div>{error && <p role="alert" className="error-box">{error}</p>}<div className="form-actions"><Button type="button" variant="secondary" onClick={() => { if (dirty && !confirmDiscardChanges()) return; navigate('/products') }}>Cancel</Button><Button disabled={busy}>{busy ? 'Saving...' : 'Save product'}</Button></div></form></Card></>
 }
 
 type PriceHistoryRow = {
@@ -162,6 +164,7 @@ export function ProductDetail() {
   ]
 
   return <>
+    <BackLink fallback="/products" />
     <PageTitle eyebrow="PRODUCT" title={product.name} action={organization?.role !== 'viewer' && <Link className="button button-secondary" to={`/products/${id}/edit`}>Edit product</Link>} />
     <Card className="detail-card"><dl className="detail-list"><dt>Code</dt><dd>{product.product_code ? <Link className="text-link mono" to={`/products?search=${encodeURIComponent(product.product_code)}`}>{product.product_code}</Link> : '—'}</dd><dt>HSN</dt><dd>{product.hsn_code || '—'}</dd><dt>Unit</dt><dd>{product.unit}</dd><dt>Default rate</dt><dd>{money(product.default_rate)}</dd><dt>Default GST</dt><dd>{product.gst_rate}%</dd><dt>Description</dt><dd>{product.description || '—'}</dd></dl></Card>
 

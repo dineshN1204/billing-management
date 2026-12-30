@@ -16,8 +16,10 @@ const TYPE_LABEL: Record<string, string> = {
  * suppliers and subcontractors live in `customers` with a party_type, so this
  * one picker serves every DC and GSTIN uniqueness still holds.
  *
- * The results list is portaled to document.body and positioned fixed under the
- * input so it overlays outside any container instead of being clipped by one.
+ * The results list is portaled to document.body with `.dc-picker-results--portal`
+ * (position: fixed, inline viewport coordinates from getBoundingClientRect) so it
+ * overlays outside any container instead of being clipped by one, and tracks the
+ * input when the page scrolls.
  */
 export function DcPartyPicker({
   organizationId,
@@ -161,7 +163,7 @@ export function DcPartyPicker({
         createPortal(
           <ul
             id="dc-party-picker-results"
-            className="dc-picker-results"
+            className="dc-picker-results dc-picker-results--portal"
             role="listbox"
             aria-label={label}
             style={{ top: anchor.top, left: anchor.left, width: anchor.width }}

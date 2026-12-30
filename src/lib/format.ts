@@ -345,6 +345,13 @@ export function friendlyError(error: unknown): string {
       ? `This site (${origin}) is not allowed to sign in. An administrator must add it as a trusted domain in Neon Auth.`
       : 'This site is not allowed to sign in. An administrator must add this address as a trusted domain in Neon Auth.'
   }
+  // A lapsed token can surface as a bare 403 whose wording mentions neither
+  // JWT nor expiry. Name the session first when the rejection actually says
+  // so, or a customer insert that failed on an expired token reads as a
+  // permissions problem. Genuine refusals (row-level security, FORBIDDEN
+  // business codes) carry none of these markers and keep their wording below.
+  const fingerprint = errorFingerprint(error)
+  if (isSessionRejected(error) && (fingerprint.includes('jwt') || fingerprint.includes('pgrst301') || fingerprint.includes('token') || fingerprint.includes('unauthenticated') || fingerprint.includes('authentication'))) return 'Your session has expired. Sign in again to continue.'
   if (message.includes('FORBIDDEN') || message.includes('row-level security') || message.includes('permission denied')) return 'You do not have permission for this action.'
   if (message.includes('Failed to fetch') || message.includes('NetworkError')) return 'Connection failed. Check your internet and try again.'
   if (isAlreadyBootstrapped(error)) return 'You already have a workspace.'
@@ -428,11 +435,13 @@ export function isSessionRejected(error: unknown): boolean {
     if (status === 401 || status === 403) return true
     const code = typeof record.code === 'string' ? record.code.toLowerCase() : ''
     if (code === 'bad_jwt' || code === 'no_token' || code === 'session_not_found'
+      || code === 'pgrst301' || code === 'pgrst302'
       || code === 'token_expired' || code === 'jwt_expired' || code === 'unauthorized') return true
   }
 
   const fingerprint = errorFingerprint(error)
   return fingerprint.includes('pgrst301')
+    || fingerprint.includes('pgrst302')
     || fingerprint.includes('unauthenticated')
     || fingerprint.includes('authentication required')
     || fingerprint.includes('a valid token is needed')

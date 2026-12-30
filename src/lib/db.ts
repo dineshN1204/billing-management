@@ -16,17 +16,83 @@ export const db = createClient<Database>({
   dataApi: { url: urls.dataApi, options: { global: { fetch: recoveringFetch } } },
 })
 
+/** Seconds before real expiry at which a token is treated as stale. */
+const EXPIRY_MARGIN_S = 30
+
+/** The `exp` claim of a JWT, in seconds, or null when it cannot be read. */
+function jwtExpiry(token: string | null | undefined): number | null {
+  if (!token) return null
+  try {
+    const part = token.split('.')[1]
+    if (!part) return null
+    const base64 = part.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+    const claims = JSON.parse(atob(padded)) as { exp?: unknown }
+    return typeof claims.exp === 'number' && Number.isFinite(claims.exp) ? claims.exp : null
+  } catch { return null }
+}
+
+export function tokenIsUsable(token: string | null | undefined): boolean {
+  if (!token) return false
+  const exp = jwtExpiry(token)
+  return exp === null || exp > Math.floor(Date.now() / 1000) + EXPIRY_MARGIN_S
+}
+
+/** The freshest token this module has minted, used to override a stale SDK header. */
+let fresher: { token: string; exp: number | null } | null = null
+
+function rememberToken(token: string): void {
+  const exp = jwtExpiry(token)
+  if (!fresher || (exp ?? 0) >= (fresher.exp ?? 0)) fresher = { token, exp }
+}
+
+type TokenFetcher = {
+  $fetch: (path: string, options?: { method?: string }) => Promise<{ data?: { token?: unknown } | null }>
+}
+
 /**
- * Re-reads the session from the auth server and returns the token it hands back.
+ * Asks the auth server for a newly signed JWT through the JWT plugin's
+ * `/token` endpoint. The token comes in the JSON body, so this does not depend
+ * on a cross-origin `set-auth-jwt` header being exposed to the browser.
+ */
+async function requestFreshJwt(): Promise<string | null> {
+  try {
+    const client = (db.auth as unknown as { getBetterAuthInstance?: () => TokenFetcher }).getBetterAuthInstance?.()
+    if (!client) return null
+    const result = await client.$fetch('/token', { method: 'GET' })
+    const token = result?.data?.token
+    return typeof token === 'string' && token ? token : null
+  } catch { return null }
+}
+
+/**
+ * Gets a token the Data API will accept and returns it.
  *
- * `getSession()` on its own is served from the SDK's in-memory session and is
- * only re-read from the network when the SDK decides to. `forceFetch` is what
- * actually goes back to the auth server, so this is the only call here that can
- * turn a token the Data API has already rejected into one it will accept.
+ * Order matters:
+ *  1. A forced live session read, which mints a new JWT and updates the SDK's
+ *     in-memory session so the SDK's own future requests use it too.
+ *  2. If that still hands back a stale token (the `set-auth-jwt` response
+ *     header is not always exposed cross-origin), the JWT plugin's `/token`
+ *     endpoint returns a fresh token in the body.
+ *
+ * refreshSession() is deliberately not used: the adapter implements it as a
+ * cached getSession(), so it can hand back the very token the Data API just
+ * rejected and the replay then fails identically.
  */
 export async function refreshSessionToken(): Promise<string | null> {
-  const { data } = await db.auth.getSession({ forceFetch: true })
-  return data?.session?.access_token ?? null
+  let fromSession: string | null = null
+  try {
+    const { data } = await db.auth.getSession({ forceFetch: true })
+    fromSession = data?.session?.access_token ?? null
+  } catch { /* fall through to the token endpoint */ }
+  let token: string | null = tokenIsUsable(fromSession) ? fromSession : null
+  if (!token) {
+    const direct = await requestFreshJwt()
+    if (direct) token = tokenIsUsable(direct) || !fromSession ? direct : null
+    else if (fromSession) token = fromSession
+  }
+  if (token) rememberToken(token)
+  return token
 }
 
 /** One in-flight forced read shared by every request that failed at the same moment. */
@@ -37,6 +103,24 @@ function sharedRefresh(): Promise<string | null> {
     .catch(() => null)
     .finally(() => { pendingRefresh = null })
   return pendingRefresh
+}
+
+function authHeaderToken(headers: Headers): string | null {
+  const value = headers.get('Authorization') ?? headers.get('authorization')
+  const match = value?.match(/^Bearer\s+(.+)$/i)
+  return match?.[1]?.trim() || null
+}
+
+/**
+ * Picks a token to replace `rejectedToken`: a known-fresh one minted earlier
+ * when available, otherwise a fresh refresh. Never returns the rejected token
+ * itself, because replaying with it can only fail the same way.
+ */
+async function recoverToken(rejectedToken: string | null): Promise<string | null> {
+  if (fresher && fresher.token !== rejectedToken && tokenIsUsable(fresher.token)) return fresher.token
+  const token = await sharedRefresh()
+  if (!token || token === rejectedToken) return null
+  return token
 }
 
 /**
@@ -51,7 +135,11 @@ function sharedRefresh(): Promise<string | null> {
  */
 function rejectedForAuth(response: Response, body: string): boolean {
   if (response.status === 401) return true
-  return response.status === 400 && /authentication|jwt|bearer token/i.test(body)
+  if (response.status === 400) return /authentication|jwt|bearer token/i.test(body)
+  // A write whose token lapsed can come back 403 rather than 401. Only an
+  // auth-worded body earns the replay: a row-level-security refusal says
+  // "permission denied" / "row-level security" and is a genuine no.
+  return response.status === 403 && /pgrst301|jwt|token.*expir|authentication|bearer token/i.test(body)
 }
 
 /**
@@ -66,23 +154,53 @@ function rejectedForAuth(response: Response, body: string): boolean {
  * request makes that recovery happen on its own.
  */
 async function recoveringFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const response = await fetch(input, init)
-  if (response.status !== 400 && response.status !== 401) return response
+  const headers = new Headers(init?.headers)
+  let currentToken = authHeaderToken(headers)
+  let prepared = init
+
+  // The SDK's in-memory token can lag behind the real JWT expiry. Replace a
+  // missing or about-to-expire bearer token before the request leaves, and
+  // prefer a known-fresh token minted by an earlier refresh over a stale one.
+  if (!tokenIsUsable(currentToken)) {
+    const token = await recoverToken(currentToken)
+    if (token) {
+      currentToken = token
+      headers.set('Authorization', `Bearer ${token}`)
+      prepared = { ...init, headers }
+    }
+  } else if (fresher && fresher.token !== currentToken && tokenIsUsable(fresher.token)) {
+    currentToken = fresher.token
+    headers.set('Authorization', `Bearer ${fresher.token}`)
+    prepared = { ...init, headers }
+  }
+
+  const response = await fetch(input, prepared)
+  if (response.status !== 400 && response.status !== 401 && response.status !== 403) return response
   // A clone, because the caller still has to be able to read the body of
   // whichever response is finally handed back.
   const body = await response.clone().text().catch(() => '')
   if (!rejectedForAuth(response, body)) return response
-  const token = await sharedRefresh()
+  // Only replay with a genuinely different, usable token. Sending the same
+  // rejected token again just burns a round-trip and duplicates the error.
+  const token = await recoverToken(currentToken)
   if (!token) return response
-  const headers = new Headers(init?.headers)
-  headers.set('Authorization', `Bearer ${token}`)
-  return fetch(input, { ...init, headers })
+  const retryHeaders = new Headers(prepared?.headers)
+  retryHeaders.set('Authorization', `Bearer ${token}`)
+  return fetch(input, { ...prepared, headers: retryHeaders })
 }
 
 export async function accessToken(): Promise<string | null> {
   const { data, error } = await db.auth.getSession()
-  if (error || !data?.session?.access_token) return null
-  return data.session.access_token
+  const token = error ? null : data?.session?.access_token ?? null
+  if (!token) return null
+  // A token the client can prove is past its expiry is refreshed before it is
+  // sent. A token with no readable exp is passed through untouched.
+  const exp = jwtExpiry(token)
+  if (exp !== null && exp <= Math.floor(Date.now() / 1000) + EXPIRY_MARGIN_S) {
+    return refreshSessionToken()
+  }
+  if (fresher && fresher.token !== token && tokenIsUsable(fresher.token)) return fresher.token
+  return token
 }
 
 /**
@@ -99,8 +217,15 @@ export async function accessToken(): Promise<string | null> {
  * lands on a compute with a fresh cache.
  */
 function isMissingFromSchemaCache(cause: unknown): boolean {
-  const message = describeError(cause, '')
-  return message.includes('PGRST202') || message.includes('in the schema cache')
+  const message = describeError(cause, '').toLowerCase()
+  if (message.includes('pgrst202') || message.includes('in the schema cache') || message.includes('could not find the function')) return true
+  // The structured PostgREST error carries the code separately from the
+  // message, and the Neon Data API sometimes drops the wording entirely.
+  if (typeof cause === 'object' && cause !== null) {
+    const code = (cause as Record<string, unknown>).code
+    if (code === 'PGRST202') return true
+  }
+  return false
 }
 
 /**

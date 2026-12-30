@@ -1,8 +1,8 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { db } from './db'
+import { db, refreshSessionToken, tokenIsUsable } from './db'
 import { resolveMembership } from './membership'
-import { describeError } from './format'
+import { describeError, isSessionRejected } from './format'
 import type { MembershipLookup, Organization } from './membership'
 
 export type SessionUser = { id: string; email?: string | null }
@@ -12,12 +12,12 @@ export type SessionUser = { id: string; email?: string | null }
  *
  * The SDK caches the session in memory and schedules no refresh of its own, so a
  * tab left alone keeps presenting the same bearer token until the server stops
- * accepting it. Four hours sits comfortably inside the lifetime of the 24-hour
- * token the server issues, and the alternative - discovering the expiry through a
- * failed query - is what left both dashboards showing an error until the page
- * was reloaded by hand.
+ * accepting it. Access tokens live 15 minutes (Neon Auth's JWT TTL), so ten
+ * minutes sits comfortably inside that lifetime. The alternative - discovering
+ * the expiry through a failed query - is what left both dashboards showing an
+ * error until the page was reloaded by hand.
  */
-const SESSION_REFRESH_MS = 240 * 60 * 1000
+const SESSION_REFRESH_MS = 10 * 60 * 1000
 
 /**
  * `loadError` is what keeps a failed lookup honest: `organization` is null both
@@ -56,18 +56,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   async function readMembership(userId: string): Promise<MembershipLookup> {
     let failure: unknown = null
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 400 * Math.pow(2, attempt - 1)))
+      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 200 * Math.pow(2, attempt - 1)))
       try {
         const result = await db.from('memberships').select('organization_id,role,organizations(name,gstin,address,phone,email,state_code,payment_term_days,bank_name,bank_account_number,bank_account_name,bank_ifsc,bank_branch)').eq('user_id', userId).limit(1).maybeSingle()
-        return resolveMembership(result.data, result.error)
+        if (!result.error) return resolveMembership(result.data, null)
+        failure = result.error
+        // A lapsed token fails every attempt the same way, so retrying it
+        // unchanged only delays the error screen. Rotate the token first;
+        // anything else (a cold compute, a dropped request) just waits.
+        if (attempt < 2 && isSessionRejected(result.error)) await refreshSessionToken().catch(() => null)
       } catch (cause) {
         failure = cause
+        if (attempt < 2 && isSessionRejected(cause)) await refreshSessionToken().catch(() => null)
       }
     }
     return resolveMembership(null, failure)
   }
 
-  async function refresh(): Promise<AuthSnapshot> {
+  // Concurrent refreshes (mount, the auth listener, RequireSession's grace
+  // re-read) share one in-flight run instead of racing several forced
+  // session fetches and membership queries against each other.
+  const inFlight = useRef<Promise<AuthSnapshot> | null>(null)
+
+  function refresh(): Promise<AuthSnapshot> {
+    if (inFlight.current) return inFlight.current
+    const run = doRefresh().finally(() => { if (inFlight.current === run) inFlight.current = null })
+    inFlight.current = run
+    return run
+  }
+
+  async function doRefresh(): Promise<AuthSnapshot> {
     const claim = ++ticket.current
     const commit = (next: AuthSnapshot) => {
       if (claim !== ticket.current) return
@@ -78,9 +96,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setLoading(false)
     }
     try {
-      const session = await db.auth.getSession({ forceFetch: true })
+      // Read the SDK's cached session first so a tab that already holds a fresh
+      // session (navigating back within the tab) avoids an extra network round
+      // trip. Only force-fetch when the cached token is missing, stale, or the
+      // cached read itself failed.
+      let session = await db.auth.getSession()
+      let token = session.data?.session?.access_token ?? null
+      if (!session.error && tokenIsUsable(token)) {
+        // cached session is fresh enough; skip the forced network read
+      } else {
+        session = await db.auth.getSession({ forceFetch: true })
+        token = session.data?.session?.access_token ?? null
+      }
       if (claim !== ticket.current) return latest.current
-      const identity = session.error ? null : session.data?.session?.user
+      if (session.error) {
+        // A failed session read is not proof of sign-out: a cold auth server
+        // or a dropped request lands here too. Keep whoever was signed in
+        // and surface the failure for the retry screen instead.
+        commit({ user: latest.current.user, organization: latest.current.organization, loadError: describeError(session.error, 'Your session could not be read just now. Please try again.') })
+        return latest.current
+      }
+      const identity = session.data?.session?.user
       if (!identity) {
         commit({ user: null, organization: null, loadError: null })
         return latest.current
@@ -98,8 +134,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       commit({ user: nextUser, organization: lookup.kind === 'member' ? lookup.organization : null, loadError: null })
       return latest.current
-    } catch {
-      commit({ user: null, organization: null, loadError: null })
+    } catch (cause) {
+      // Same rule as above: a thrown transient failure must not sign the
+      // user out. Only a clean "no session" answer above may do that.
+      commit({ user: latest.current.user, organization: latest.current.organization, loadError: describeError(cause, 'Your session could not be read just now. Please try again.') })
       return latest.current
     }
   }
@@ -115,6 +153,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       failure = cause instanceof Error ? cause : new Error(describeError(cause, 'Could not sign out. Please try again.'))
     }
     // Always re-read the session, otherwise a rejected sign-out leaves the UI stuck.
+    // A run started before the sign-out must not be shared with this read.
+    inFlight.current = null
     await refresh()
     return failure
   }
@@ -127,9 +167,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // do not go through refresh(), because nothing about the user or their
     // workspace can have changed while the tab was idle or hidden, and re-reading
     // the membership would put a second query in front of every page load.
-    const keepAlive = window.setInterval(() => { void db.auth.getSession({ forceFetch: true }) }, SESSION_REFRESH_MS)
+    // refreshSessionToken() rotates the token with the auth server, so the next
+    // query carries a fresh bearer token instead of the one about to expire.
+    const keepAlive = window.setInterval(() => { void refreshSessionToken().catch(() => null) }, SESSION_REFRESH_MS)
     const recheckOnReturn = () => {
-      if (document.visibilityState === 'visible') void db.auth.getSession({ forceFetch: true })
+      if (document.visibilityState === 'visible') void refreshSessionToken().catch(() => null)
     }
     document.addEventListener('visibilitychange', recheckOnReturn)
 

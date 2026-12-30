@@ -60,7 +60,7 @@ export default defineConfig({
       workbox: {
         // The application shell only: hashed build output plus the icons.
         // No source maps, no markdown, no anything the browser never requests.
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest}'],
+        globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest,woff2}'],
         // The pdfmake and virtual-font chunks are the largest artefacts in the build
         // (~1.9 MB together) and are only needed when a PDF is generated.
         // Excluding them keeps the install light on a phone; the browser Print

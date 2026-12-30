@@ -25,6 +25,12 @@ export type Customer = {
    * means the organization default (organizations.payment_term_days) applies.
    */
   payment_term_days: number | null
+  /**
+   * Money this customer has paid against no bill yet: the surplus of a bulk
+   * payment that covered every open bill. Held as a credit, shown on the
+   * customer profile and on new bills. Added by migration 0108.
+   */
+  advance_balance: number
   created_at: string
   deleted_at: string | null
 }
@@ -90,6 +96,15 @@ export type Bill = {
    * A generated column in the database, so every screen reads the same figure.
    */
   remaining_amount: number
+  /**
+   * The one credit/debit adjustment on this bill, amount exactly as the
+   * customer states it (GST already included in their figure). Debit lowers
+   * what is payable, credit raises it. `none` is the default and changes
+   * nothing. Added by migration 0111.
+   */
+  adjustment_type: 'none' | 'debit' | 'credit'
+  adjustment_amount: number
+  adjustment_reason: string | null
   version: number
   /**
    * Why this bill was cancelled, set when it is cancelled and cleared when it
@@ -122,6 +137,83 @@ export type BillItem = {
   cess_amount: number
   cess_rate: number
   line_total: number
+}
+/**
+ * One real-world payment from a customer. A bulk payment that covered several
+ * bills is one receipt per bill slice; the allocations live in bill_payments.
+ * The `backfilled` rows are reconstructions of the pre-ledger paid_amount
+ * figure, flagged so the screens can distinguish them from real entries.
+ */
+export type PaymentReceipt = {
+  id: string
+  organization_id: string
+  customer_id: string
+  bill_id: string
+  payment_date: string
+  payment_method: Bill['payment_method']
+  reference: string | null
+  amount: number
+  /** Shared by every allocation receipt of one bulk payment; null for single-bill payments. */
+  group_id: string | null
+  source: 'manual' | 'bulk' | 'backfill' | 'bill_form'
+  backfilled: boolean
+  created_by: string | null
+  created_at: string
+}
+/** One bill's slice of a receipt. Append-only: a correction voids the row and inserts a new one. */
+export type BillPayment = {
+  id: string
+  organization_id: string
+  receipt_id: string
+  bill_id: string
+  amount: number
+  voided_at: string | null
+  voided_by: string | null
+  created_by: string | null
+  created_at: string
+}
+/**
+ * A debit record a customer files: a standing set-off against what the customer
+ * owes in total (a customer-level offset), not against one bill. It lowers the
+ * customer's net payable without touching any bill's totals or invoice.
+ * Added by migration 0118.
+ */
+export type DebitNote = {
+  id: string
+  customer_id: string
+  customer_name: string
+  bill_id: string | null
+  bill_number: string | null
+  debit_date: string
+  amount: number
+  reason: string
+  voided: boolean
+}
+/** One row of bill_payment_history: a receipt joined to its allocation on a bill. */
+export type BillPaymentHistoryRow = {
+  receipt_id: string
+  payment_date: string
+  payment_method: Bill['payment_method']
+  reference: string | null
+  amount: number
+  backfilled: boolean
+  voided: boolean
+}
+/** One row of customer_payment_ledger: a payment allocation against a customer's bill. */
+export type CustomerLedgerRow = {
+  receipt_id: string
+  payment_date: string
+  payment_method: Bill['payment_method']
+  reference: string | null
+  amount: number
+  backfilled: boolean
+  bill_id: string
+  bill_number: string
+  bill_date: string
+  payment_status: Bill['payment_status']
+  grand_total: number
+  remaining_amount: number
+  allocated: number
 }
 export type Attachment = { id: string; bill_id: string; file_path: string; file_name: string; mime_type: string | null }
 export type OcrJob = {
@@ -167,6 +259,15 @@ export type BillPayload = {
    * and for a paid one (the whole total). Null when it does not apply.
    */
   amount_received?: number | null
+  /**
+   * The one credit/debit adjustment on the bill. The amount is taken exactly
+   * as the customer states it (GST already included in their figure); the
+   * database never adds tax to it. Debit lowers the payable total, credit
+   * raises it, none changes nothing. Added by migration 0111.
+   */
+  adjustment_type?: Bill['adjustment_type']
+  adjustment_amount?: number | null
+  adjustment_reason?: string | null
   notes: string | null
   /**
    * Provenance and verification, set when a bill is first created.

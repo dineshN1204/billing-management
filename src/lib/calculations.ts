@@ -2,13 +2,34 @@ import Decimal from 'decimal.js'
 import { today as localToday } from './format'
 import type { BillPayloadItem } from './types'
 
-export function calculateBill(items: BillPayloadItem[], mode: 'intra' | 'inter') {
-  const totals = { subtotal: 0, discount: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, cess: 0, total: 0 }
+/** One line's amounts, worked out the way the database works them out on save. */
+export type CalculatedLine = {
+  /** Quantity × rate, rounded to paise before anything else is taken off it. */
+  line_subtotal: number
+  discount: number
+  taxable_amount: number
+  cgst_amount: number
+  sgst_amount: number
+  igst_amount: number
+  cess_amount: number
+  cess_rate: number
+  line_total: number
+}
+
+/**
+ * The amounts of every line, in order.
+ *
+ * The same arithmetic `calculateBill` totals up, kept per line so a preview of
+ * the invoice being built shows the figures the saved bill will carry. The
+ * rounding is the database's: gross is rounded to two places first, then the
+ * discount comes off it, then the tax is rounded.
+ */
+export function calculateLines(items: BillPayloadItem[], mode: 'intra' | 'inter'): CalculatedLine[] {
   const round = (value: Decimal) => value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
   const value = (input?: string) => {
     try { return new Decimal(input || 0) } catch { return new Decimal(0) }
   }
-  for (const item of items) {
+  return items.map(item => {
     const gross = round(value(item.quantity).mul(value(item.rate)))
     const discount = value(item.discount)
     const taxable = gross.minus(discount)
@@ -17,13 +38,32 @@ export function calculateBill(items: BillPayloadItem[], mode: 'intra' | 'inter')
     const sgst = cgst
     const igst = mode === 'inter' ? round(taxable.mul(rate).div(100)) : new Decimal(0)
     const cess = item.cess_amount && value(item.cess_amount).greaterThan(0) ? value(item.cess_amount) : round(taxable.mul(value(item.cess_rate)).div(100))
-    totals.subtotal = round(new Decimal(totals.subtotal).plus(gross)).toNumber()
-    totals.discount = round(new Decimal(totals.discount).plus(discount)).toNumber()
-    totals.taxable = round(new Decimal(totals.taxable).plus(taxable)).toNumber()
-    totals.cgst = round(new Decimal(totals.cgst).plus(cgst)).toNumber()
-    totals.sgst = round(new Decimal(totals.sgst).plus(sgst)).toNumber()
-    totals.igst = round(new Decimal(totals.igst).plus(igst)).toNumber()
-    totals.cess = round(new Decimal(totals.cess).plus(cess)).toNumber()
+    const lineTotal = taxable.plus(cgst).plus(sgst).plus(igst).plus(cess)
+    return {
+      line_subtotal: gross.toNumber(),
+      discount: discount.toNumber(),
+      taxable_amount: taxable.toNumber(),
+      cgst_amount: cgst.toNumber(),
+      sgst_amount: sgst.toNumber(),
+      igst_amount: igst.toNumber(),
+      cess_amount: cess.toNumber(),
+      cess_rate: value(item.cess_rate).toNumber(),
+      line_total: lineTotal.toNumber(),
+    }
+  })
+}
+
+export function calculateBill(items: BillPayloadItem[], mode: 'intra' | 'inter') {
+  const totals = { subtotal: 0, discount: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, cess: 0, total: 0 }
+  const round = (value: Decimal) => value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+  for (const line of calculateLines(items, mode)) {
+    totals.subtotal = round(new Decimal(totals.subtotal).plus(line.line_subtotal)).toNumber()
+    totals.discount = round(new Decimal(totals.discount).plus(line.discount)).toNumber()
+    totals.taxable = round(new Decimal(totals.taxable).plus(line.taxable_amount)).toNumber()
+    totals.cgst = round(new Decimal(totals.cgst).plus(line.cgst_amount)).toNumber()
+    totals.sgst = round(new Decimal(totals.sgst).plus(line.sgst_amount)).toNumber()
+    totals.igst = round(new Decimal(totals.igst).plus(line.igst_amount)).toNumber()
+    totals.cess = round(new Decimal(totals.cess).plus(line.cess_amount)).toNumber()
   }
   totals.total = new Decimal(totals.taxable).plus(totals.cgst).plus(totals.sgst).plus(totals.igst).plus(totals.cess).toNumber()
   return totals
@@ -35,7 +75,9 @@ export function calculateBill(items: BillPayloadItem[], mode: 'intra' | 'inter')
  * The same rule the database applies (migration 0038): an unpaid bill has
  * received nothing, a paid bill has received its whole total, and a partly
  * paid bill has received what has been typed into it. The remaining is the
- * total less the received, and never below zero.
+ * total less the received, and never below zero. A debit note is a
+ * customer-level offset (migration 0118), not a bill figure, so it is not
+ * netted here.
  *
  * The form uses this so the figure on the screen and the figure on the saved
  * bill are the same figure; the database works it out again on save.
@@ -45,13 +87,14 @@ export function paymentBalance(
   status: 'paid' | 'partial' | 'unpaid',
   amountReceived: string | number,
 ) {
+  const netTotal = Math.max(0, total)
   const received = status === 'paid'
-    ? total
+    ? netTotal
     : status === 'partial'
       ? (Number.isFinite(Number(amountReceived)) ? Number(amountReceived) : 0)
       : 0
-  const remaining = Math.max(0, Math.round((total - received) * 100) / 100)
-  return { received, remaining }
+  const remaining = Math.max(0, Math.round((netTotal - received) * 100) / 100)
+  return { received, remaining, netTotal }
 }
 
 /**
@@ -71,6 +114,8 @@ export function billRemaining(bill: {
   grand_total: number
   paid_amount?: number | null
   remaining_amount?: number | null
+  adjustment_type?: 'none' | 'debit' | 'credit' | null
+  adjustment_amount?: number | null
 }): number {
   if (Number.isFinite(bill.remaining_amount)) return bill.remaining_amount as number
   return Math.max(0, bill.grand_total - (bill.paid_amount ?? 0))
